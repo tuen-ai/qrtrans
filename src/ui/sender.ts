@@ -1,4 +1,4 @@
-import { packFile, SOFT_SIZE_LIMIT } from '../codec/pack';
+import { packFile, SOFT_SIZE_LIMIT, type Packed } from '../codec/pack';
 import { manifestPeriod } from '../protocol/frame';
 import {
   PROFILES,
@@ -8,56 +8,58 @@ import {
   type QrProfile,
 } from '../render/qr-encode';
 import { QrPainter } from '../render/qr-painter';
+import { cameraPxPerModule, gridFit, MIN_PX_PER_MODULE } from '../render/grid-advice';
 import { ScreenWakeLock } from '../render/wake-lock';
 import { StatsPanel, RateMeter, formatBytes, formatRate, formatDuration } from './stats';
+import { must, setMessage } from './dom';
+import { errorMessage, formatSessionId } from '../util';
 import type { FromWorker, StartMessage, ToWorker } from '../workers/encode.worker';
 
 /**
  * 發送端：揀檔案 → 打包 → 開 worker 產 QR → 逐幀閃。
  *
- * 主線程喺播放期間只做兩件事：`painter.draw()` 同 `postMessage({type:'ack'})`。
- * 所有重工（fountain 產包 + QR 編碼）都喺 worker，所以幀率好穩。
+ * 主線程喺播放期間每幀只做：`painter.setMatrix()`（模組寫入 ImageData）、
+ * `painter.draw()`（放大畫出嚟）、ack 返畀 worker，同埋更新記憶體入面嘅
+ * 統計。fountain 產包同 QR 編碼呢啲重工全部喺 worker，所以幀率好穩。
  */
 
 /** 預先準備幾多幀。太少會斷流，太多食記憶體又令 stop 反應慢。 */
 const PREBUFFER = 8;
 
 /**
- * 開幾多個編碼 worker。
+ * 一個編碼 worker 每秒編幾多個 QR 就要開第二個。
  *
- * 釘死 mask 之後單核已經好夠（v40 實測 2.3 ms/幀 = 433 fps 上限），
- * 所以平時一個就夠。開多個係為咗畀高幀率同將來多碼並排留餘裕，
- * 而且每個 worker 都要抄一份 payload，唔好無謂開。
+ * 釘死 mask 之後單核已經好夠（最密 v40 實測 2.3 ms/個 ≈ 400 個/秒），
+ * 呢度留返一半餘裕。每個 worker 都要抄一份 payload，所以唔好無謂開。
  */
+const CODES_PER_WORKER = 200;
+
+/** 估計要播幾多幀：實測掉幀之下大約 1.5 × K */
+const FRAMES_PER_BLOCK_ESTIMATE = 1.5;
+
+/** 非全螢幕時 QR 最多佔視窗高度幾多（留返位畀統計面板同掣） */
+const STAGE_HEIGHT_FRACTION = 0.62;
+/** `.qr-stage` 上下左右 padding 加埋（style.css 12px × 2）；全螢幕時係 0 */
+const STAGE_PADDING = 24;
+
 function encodeWorkerCount(targetFps: number, grid: number): number {
   const cores = navigator.hardwareConcurrency || 4;
   if (cores <= 2) return 1;
-  // 每秒要編碼嘅 QR 數 = fps × grid²。實測最密嘅 v40 都係 2.3 ms/個，
-  // 所以大約 400 個/秒係一個 worker 嘅上限；留一半餘裕
-  const codesPerSecond = targetFps * grid * grid;
-  return codesPerSecond > 200 ? 2 : 1;
+  // 每秒要編碼嘅 QR 數 = fps × grid²
+  return targetFps * grid * grid > CODES_PER_WORKER ? 2 : 1;
 }
 
-/**
- * 一句話講呢個「密度 × 格數」組合實唔實際。
- *
- * 實測嘅硬底線：**每個模組要有 3 個相機像素**，跌到 2 就完全解唔到
- * （唔係差啲，係 0%）。所以喺 1080p 鏡頭之下，可用嘅模組總數大約係
- * `1080 × 0.9 / 3 ≈ 324`，而 `總模組 = (QR 邊長 + 8) × 格數`。
- *
- * 呢個約束令「最密嘅 QR」唔等於「最快」—— 實測 1080p：
- *   極速 v40 單碼 153 KB/s ＜ 平衡 v27 2×2 **232 KB/s** ＞ 穩陣 v20 3×3 214 KB/s
- */
+/** 一句話講呢個「密度 × 格數」組合實唔實際（計法見 grid-advice.ts）。 */
 function gridAdvice(profile: QrProfile, grid: number): string {
-  const totalModules = (profile.size + 8) * grid;
-  const pxPerModule = (1080 * 0.9) / totalModules;
-  if (pxPerModule < 2.6) {
-    return `⚠ 1080p 鏡頭得 ${pxPerModule.toFixed(1)} px/模組 —— 實測低過 3 就解唔到。揀疏啲嘅密度或者少啲格。`;
+  const px = cameraPxPerModule(profile, grid).toFixed(1);
+  switch (gridFit(profile, grid)) {
+    case 'fail':
+      return `⚠ 1080p 鏡頭得 ${px} px/模組 —— 實測低過 ${MIN_PX_PER_MODULE} 就解唔到。揀疏啲嘅密度或者少啲格。`;
+    case 'tight':
+      return `1080p 鏡頭約 ${px} px/模組 —— 啱啱夠，要拿穩部機。`;
+    case 'ok':
+      return `1080p 鏡頭約 ${px} px/模組，有餘裕。`;
   }
-  if (pxPerModule < 3.4) {
-    return `1080p 鏡頭約 ${pxPerModule.toFixed(1)} px/模組 —— 啱啱夠，要拿穩部機。`;
-  }
-  return `1080p 鏡頭約 ${pxPerModule.toFixed(1)} px/模組，有餘裕。`;
 }
 
 const STAT_KEYS = [
@@ -79,9 +81,16 @@ interface QueuedFrame {
   size: number;
   modules: Uint8Array;
   grid: number;
-  bytes: number;
   /** 邊個 worker 產嘅 —— 消耗咗要 ack 返畀佢 */
   source: Worker;
+}
+
+/** 播緊嘅嘢。**一定要用開始嗰陣定落嘅值**，唔好播到一半再讀返個下拉選單。 */
+interface Playback {
+  profile: QrProfile;
+  grid: number;
+  /** 扣走 manifest 插播之後，有幾多成嘅格真係載資料（計理論吞吐） */
+  dataFraction: number;
 }
 
 export class SenderView {
@@ -98,6 +107,8 @@ export class SenderView {
   private readonly stopBtn: HTMLButtonElement;
   private readonly fullscreenBtn: HTMLButtonElement;
   private readonly errorEl: HTMLElement;
+  /** 播放期間嘅提示（setup 面板收埋咗，錯誤寫落嗰度用戶睇唔到） */
+  private readonly playNoticeEl: HTMLElement;
   private readonly stage: HTMLElement;
   private readonly painter: QrPainter;
   private readonly stats: StatsPanel;
@@ -110,16 +121,22 @@ export class SenderView {
   /** 上次量尺寸嗰陣係幾多個模組；變咗就要重新量 */
   private sizedFor = 0;
 
+  private playback: Playback | null = null;
+  /** 打包緊（gzip + SHA-256 大檔案要幾百毫秒） */
+  private packing = false;
+  /**
+   * 每次 start / stop 都遞增。打包係 async 嘅，完成嗰陣如果對唔上，
+   * 即係期間用戶已經撳咗停止、轉咗 tab、或者換咗檔案 —— 唔好照播。
+   */
+  private startSeq = 0;
+
   private startedAt = 0;
   private framesShown = 0;
-  /** 目前播緊嘅檔案切咗幾多個 block（計理論吞吐用） */
-  private blockCount = 1;
   private lastFrameAt = 0;
   private readonly fpsMeter = new RateMeter();
   /** 播放期間唔畀螢幕熄／變暗 —— 一暗 QR 就解唔到 */
   private readonly wakeLock = new ScreenWakeLock();
   private targetFps = 30;
-  private running = false;
 
   constructor(root: HTMLElement) {
     this.setupEl = must(root, '#send-setup');
@@ -135,6 +152,7 @@ export class SenderView {
     this.stopBtn = must(root, '#send-stop');
     this.fullscreenBtn = must(root, '#send-fullscreen');
     this.errorEl = must(root, '#send-error');
+    this.playNoticeEl = must(root, '#send-play-notice');
     this.stage = must(root, '#qr-stage');
 
     this.painter = new QrPainter(must<HTMLCanvasElement>(root, '#qr-canvas'));
@@ -148,10 +166,19 @@ export class SenderView {
     this.fpsSelect.addEventListener('change', () => {
       this.targetFps = Number(this.fpsSelect.value);
       this.stats.set('目標 FPS', String(this.targetFps));
+      if (this.file) this.showFileSummary(this.file);
     });
     this.startBtn.addEventListener('click', () => void this.start());
     this.stopBtn.addEventListener('click', () => this.stop());
+
+    // iPhone Safari 只准 <video> 全螢幕，個掣撳咗都冇反應 —— 唔好擺個假掣出嚟
+    this.fullscreenBtn.hidden =
+      !document.fullscreenEnabled || typeof this.stage.requestFullscreen !== 'function';
     this.fullscreenBtn.addEventListener('click', () => this.toggleFullscreen());
+    document.addEventListener('fullscreenchange', () => {
+      this.fullscreenBtn.textContent = document.fullscreenElement ? '退出全螢幕' : '全螢幕';
+      this.applySize();
+    });
   }
 
   // ── 設定階段 ──────────────────────────────────────────
@@ -202,6 +229,8 @@ export class SenderView {
     this.fileInput.addEventListener('change', () => {
       const file = this.fileInput.files?.[0];
       if (file) this.acceptFile(file);
+      // 清返，等用戶可以再揀同一個檔案（唔清嘅話唔會觸發 change）
+      this.fileInput.value = '';
     });
 
     for (const type of ['dragenter', 'dragover'] as const) {
@@ -221,6 +250,12 @@ export class SenderView {
   }
 
   private acceptFile(file: File): void {
+    if (this.playback) return; // 播緊嘅時候 setup 面板根本睇唔到，保險起見
+    if (this.packing) {
+      // 打包到一半換咗檔案：當用戶改變主意，取消嗰次 start
+      this.startSeq++;
+      this.setPacking(false);
+    }
     this.file = file;
     this.startBtn.disabled = false;
     this.hideError();
@@ -237,58 +272,85 @@ export class SenderView {
     const cells = this.selectedGrid() ** 2;
     // 未壓縮前嘅粗略估算，畀用戶有個心理準備
     const blocks = Math.ceil(file.size / profile.blockSize);
-    const framesNeeded = blocks * 1.5; // 實測掉幀之下大約 1.5×K
-    const seconds = framesNeeded / (this.targetFps * cells);
+    const seconds = (blocks * FRAMES_PER_BLOCK_ESTIMATE) / (this.targetFps * cells);
     const title = must<HTMLElement>(this.dropZone, '.dropzone-title');
     const hint = must<HTMLElement>(this.dropZone, '.dropzone-hint');
     title.textContent = file.name;
     hint.textContent = `${formatBytes(file.size)} · 約 ${blocks} 個 block · 估計 ${formatDuration(seconds * 1000)}（未計壓縮）`;
   }
 
+  private setPacking(on: boolean): void {
+    this.packing = on;
+    this.startBtn.disabled = on || this.file === null;
+    this.startBtn.textContent = on ? '打包緊…' : '開始播放';
+  }
+
   // ── 播放 ──────────────────────────────────────────────
 
   private async start(): Promise<void> {
-    if (!this.file || this.running) return;
-    this.hideError();
-    this.startBtn.disabled = true;
-
+    if (!this.file || this.playback || this.packing) return;
+    const file = this.file;
     const profile = getProfile(this.selectedProfileId());
-    let packed;
+    const grid = this.selectedGrid();
+    const seq = ++this.startSeq;
+    this.hideError();
+    this.setPacking(true);
+
+    let packed: Packed;
     try {
-      packed = await packFile(this.file, profile.blockSize);
+      packed = await packFile(file, profile.blockSize);
     } catch (err) {
-      this.showError(`打包失敗：${err instanceof Error ? err.message : String(err)}`);
-      this.startBtn.disabled = false;
+      if (seq !== this.startSeq) return;
+      this.setPacking(false);
+      this.showError(`打包失敗：${errorMessage(err)}`);
       return;
     }
+    // 打包期間用戶撳咗停止、轉咗 tab、或者換咗檔案 —— 呢次 start 已經作廢
+    if (seq !== this.startSeq) return;
+    this.setPacking(false);
+    this.beginPlayback(packed, profile, grid);
+  }
 
+  private beginPlayback(packed: Packed, profile: QrProfile, grid: number): void {
     const sessionId = crypto.getRandomValues(new Uint16Array(1))[0]!;
+    const blockCount = packed.manifest.blockCount;
 
-    this.running = true;
+    this.playback = {
+      profile,
+      grid,
+      dataFraction: 1 - 1 / manifestPeriod(blockCount, grid * grid),
+    };
     this.queue = [];
     this.framesShown = 0;
     this.startedAt = performance.now();
     this.lastFrameAt = 0;
     this.setupEl.hidden = true;
     this.playingEl.hidden = false;
+    setMessage(this.playNoticeEl, '');
 
     this.stats.set('檔案', packed.manifest.fileName);
     this.stats.set('原始大細', formatBytes(packed.manifest.originalSize));
+    const compressed = packed.compressionRatio > 0.01;
     this.stats.set(
       '實際傳送',
-      packed.compressionRatio > 0.01
+      compressed
         ? `${formatBytes(packed.payload.length)}（壓縮 ${(packed.compressionRatio * 100).toFixed(0)}%）`
         : formatBytes(packed.payload.length),
-      packed.compressionRatio > 0.01 ? 'good' : 'plain',
+      compressed ? 'good' : 'plain',
     );
     this.stats.set('BLOCK LEN', `${packed.manifest.blockSize} B`);
-    this.stats.set('BLOCK 數 (K)', String(packed.manifest.blockCount));
-    this.blockCount = packed.manifest.blockCount;
+    this.stats.set('BLOCK 數 (K)', String(blockCount));
     this.stats.set('目標 FPS', String(this.targetFps));
-    this.stats.set('SESSION', sessionId.toString(16).toUpperCase().padStart(4, '0'));
+    this.stats.set('SESSION', formatSessionId(sessionId));
     this.stats.start();
 
-    const grid = this.selectedGrid();
+    this.spawnEncoders(packed, profile, grid, sessionId);
+    void this.wakeLock.request();
+    this.observeResize();
+    this.rafId = requestAnimationFrame((t) => this.tick(t));
+  }
+
+  private spawnEncoders(packed: Packed, profile: QrProfile, grid: number, sessionId: number): void {
     const workerCount = encodeWorkerCount(this.targetFps, grid);
     for (let i = 0; i < workerCount; i++) {
       const worker = new Worker(new URL('../workers/encode.worker.ts', import.meta.url), {
@@ -312,24 +374,15 @@ export class SenderView {
       worker.postMessage(startMsg, [startMsg.payload.buffer]);
       this.workers.push(worker);
     }
-
-    void this.wakeLock.request();
-    this.observeResize();
-    this.rafId = requestAnimationFrame((t) => this.tick(t));
   }
 
   private onWorkerMessage(source: Worker, msg: FromWorker): void {
+    if (!this.workers.includes(source)) return; // 已經停咗嘅舊 worker
     if (msg.type === 'error') {
       this.failPlayback(msg.message);
       return;
     }
-    this.queue.push({
-      size: msg.size,
-      modules: msg.modules,
-      grid: msg.grid,
-      bytes: msg.bytes,
-      source,
-    });
+    this.queue.push({ size: msg.size, modules: msg.modules, grid: msg.grid, source });
   }
 
   /**
@@ -337,11 +390,11 @@ export class SenderView {
    * 咁樣 30fps 目標喺 60Hz / 120Hz 螢幕上都準。
    */
   private tick(now: number): void {
-    if (!this.running) return;
+    if (!this.playback) return;
     this.rafId = requestAnimationFrame((t) => this.tick(t));
 
     const interval = 1000 / this.targetFps;
-    // 容忍半幀誤差，唔好因為 rAF 差少少就跳過一整幀
+    // 容忍一成誤差，唔好因為 rAF 差少少就跳過一整幀
     if (this.lastFrameAt !== 0 && now - this.lastFrameAt < interval * 0.9) return;
 
     const frame = this.queue.shift();
@@ -357,52 +410,50 @@ export class SenderView {
     this.lastFrameAt = now;
     this.framesShown++;
     this.fpsMeter.tick(now);
-    this.updateLiveStats(now);
+    this.updateLiveStats(now, this.playback);
   }
 
-  private updateLiveStats(now: number): void {
-    const elapsed = now - this.startedAt;
+  private updateLiveStats(now: number, playback: Playback): void {
     const fps = this.fpsMeter.rate(now);
     this.stats.set('實際 FPS', fps.toFixed(1), fps >= this.targetFps * 0.9 ? 'good' : 'hot');
     this.stats.set('已播幀數', String(this.framesShown));
-    this.stats.set('ELAPSED', formatDuration(elapsed));
+    this.stats.set('ELAPSED', formatDuration(now - this.startedAt));
     this.stats.set(
       '緩衝',
       `${this.queue.length} / ${PREBUFFER}${this.workers.length > 1 ? ` (${this.workers.length}w)` : ''}`,
       this.queue.length === 0 ? 'hot' : 'plain',
     );
-
-    const profile = getProfile(this.selectedProfileId());
     // 「理論吞吐」= 假設接收端一幀都唔漏嘅上限，用嚟同接收端實際 goodput 對比
-    const dataFraction = 1 - 1 / manifestPeriod(this.blockCount);
-    const cells = this.selectedGrid() ** 2;
+    const cells = playback.grid * playback.grid;
     this.stats.set(
       '理論吞吐',
-      formatRate(profile.blockSize * this.targetFps * cells * dataFraction),
+      formatRate(playback.profile.blockSize * this.targetFps * cells * playback.dataFraction),
     );
   }
 
   /**
    * 重新計 QR 顯示尺寸。
    *
-   * 一定要由**闊度**同視窗高度去計，唔可以用 `.qr-stage` 嘅高度 ——
+   * 平時一定要由**闊度**同視窗高度去計，唔可以用 `.qr-stage` 嘅高度 ——
    * 個 stage 嘅高度係由入面個 canvas 撐起嘅，攞佢嚟計就會變成循環依賴，
    * canvas 會永遠卡喺 300px 預設值。
+   *
+   * 全螢幕就唔同：stage 由瀏覽器定死做成個螢幕咁大、冇 padding，統計面板
+   * 同掣亦都唔喺畫面，所以直接用 stage 自己嘅闊高，唔好再留位。
    */
   private applySize = (): void => {
     if (this.painter.modulesPerSide === 0) return;
-    const pad = 24; // .qr-stage 上下左右嘅 padding
-    const available = Math.min(
-      this.stage.clientWidth - pad,
-      // 留返位畀統計面板同掣，唔好要用戶捲屏先見到成個 QR
-      window.innerHeight * 0.62,
-    );
+    const fullscreen = document.fullscreenElement === this.stage;
+    const available = fullscreen
+      ? Math.min(this.stage.clientWidth, this.stage.clientHeight)
+      : Math.min(this.stage.clientWidth - STAGE_PADDING, window.innerHeight * STAGE_HEIGHT_FRACTION);
     this.painter.resize(Math.max(120, available), window.devicePixelRatio || 1);
     this.sizedFor = this.painter.modulesPerSide;
     this.painter.draw();
   };
 
   private observeResize(): void {
+    this.resizeObserver?.disconnect();
     this.resizeObserver = new ResizeObserver(this.applySize);
     // 觀察 stage 嘅父元素：佢嘅闊度先係真正嘅可用空間
     this.resizeObserver.observe(this.stage.parentElement ?? this.stage);
@@ -412,12 +463,16 @@ export class SenderView {
 
   private toggleFullscreen(): void {
     if (document.fullscreenElement) {
-      void document.exitFullscreen();
-    } else {
-      void this.stage.requestFullscreen?.().catch(() => {
-        this.showError('呢個瀏覽器唔支援全螢幕（iOS Safari 就係咁）。可以將視窗拉大啲代替。');
-      });
+      void document.exitFullscreen().catch(() => undefined);
+      return;
     }
+    if (typeof this.stage.requestFullscreen !== 'function') {
+      setMessage(this.playNoticeEl, '呢個瀏覽器唔支援全螢幕。可以將視窗拉大啲代替。');
+      return;
+    }
+    this.stage.requestFullscreen().catch(() => {
+      setMessage(this.playNoticeEl, '開唔到全螢幕。可以將視窗拉大啲代替。');
+    });
   }
 
   private failPlayback(message: string): void {
@@ -426,7 +481,10 @@ export class SenderView {
   }
 
   stop(): void {
-    this.running = false;
+    // 作廢任何打包緊嘅 start()
+    this.startSeq++;
+    this.setPacking(false);
+    this.playback = null;
     this.wakeLock.release();
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -437,33 +495,23 @@ export class SenderView {
     window.removeEventListener('resize', this.applySize);
     this.sizedFor = 0;
 
-    for (const worker of this.workers) {
-      worker.postMessage({ type: 'stop' } satisfies ToWorker);
-      worker.terminate();
-    }
+    for (const worker of this.workers) worker.terminate();
     this.workers = [];
     this.queue = [];
 
     this.stats.stop();
     this.painter.clear();
+    setMessage(this.playNoticeEl, '');
     this.playingEl.hidden = true;
     this.setupEl.hidden = false;
-    this.startBtn.disabled = this.file === null;
-    if (document.fullscreenElement) void document.exitFullscreen();
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
   }
 
   private showError(message: string): void {
-    this.errorEl.textContent = message;
-    this.errorEl.hidden = false;
+    setMessage(this.errorEl, message);
   }
 
   private hideError(): void {
-    this.errorEl.hidden = true;
+    setMessage(this.errorEl, '');
   }
-}
-
-function must<T extends HTMLElement>(root: ParentNode, selector: string): T {
-  const el = root.querySelector<T>(selector);
-  if (!el) throw new Error(`搵唔到 DOM 元素：${selector}`);
-  return el;
 }

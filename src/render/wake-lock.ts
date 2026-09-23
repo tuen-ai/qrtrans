@@ -54,7 +54,7 @@ export class ScreenWakeLock {
     });
   }
 
-  /** 而家真係鎖住咗螢幕未？（畀 UI 顯示用） */
+  /** 而家真係鎖住咗螢幕未？ */
   get isHeld(): boolean {
     return this.sentinel !== null && !this.sentinel.released;
   }
@@ -66,8 +66,9 @@ export class ScreenWakeLock {
 
     try {
       const sentinel = await api.request('screen');
-      if (!this.wanted) {
-        // 等緊嘅時候已經被叫停
+      if (!this.wanted || this.isHeld) {
+        // 等緊嘅時候已經被叫停，或者另一個重疊嘅 acquire 已經攞到 ——
+        // 唔放嘅話呢個 sentinel 冇人記住，release() 永遠放唔返佢，螢幕會一直唔熄
         void sentinel.release().catch(() => undefined);
         return;
       }

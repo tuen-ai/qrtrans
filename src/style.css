@@ -158,6 +158,16 @@ body {
   font-size: 13px;
 }
 
+.notice {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--amber) 30%, transparent);
+  border-radius: 8px;
+  color: var(--ink-dim);
+  font-size: 13px;
+}
+
 .error {
   margin: 12px 0 0;
   padding: 10px 12px;

@@ -1,10 +1,13 @@
-import { Camera, listCameras, type CameraOption } from '../render/camera';
+import { Camera, FATAL_CAMERA_ERRORS, listCameras, type CameraOption } from '../render/camera';
 import { ScreenWakeLock } from '../render/wake-lock';
-import { decodeFrame, type Manifest, type StreamInfo } from '../protocol/frame';
-import { LtDecoder, expectedPackets } from '../protocol/lt-decoder';
-import { unpackPayload, type Unpacked } from '../codec/unpack';
+import { decodeFrame, FLAG_GZIP } from '../protocol/frame';
+import { expectedPackets } from '../protocol/lt-decoder';
+import { ReceiveSession } from '../protocol/session';
+import { canGunzip, unpackPayload, type Unpacked } from '../codec/unpack';
 import { StatsPanel, RateMeter, formatBytes, formatRate, formatDuration } from './stats';
-import type { DecodeRequest, DecodeResponse } from '../workers/decode.worker';
+import { must, setMessage } from './dom';
+import { errorMessage, formatSessionId } from '../util';
+import type { DecodeRequest, DecodeResponse, DecodeResult } from '../workers/decode.worker';
 
 /**
  * 接收端：相機 → worker pool 解 QR → LT 解碼 → 還原檔案。
@@ -23,13 +26,14 @@ const ROI_MARGIN = 1.35;
 const ROI_UNLOCK_MISSES = 15;
 /** 送去解碼嘅圖最長邊上限；再大就淨係燒 CPU，對解碼率冇幫助 */
 const MAX_DECODE_DIM = 1280;
-/** 見到幾多次陌生 session 嘅 manifest 先當發送端換咗檔案 */
-const SESSION_SWITCH_THRESHOLD = 3;
+/** 取幀 canvas 每邊對齊到幾多像素 —— ROI 每幀郁一兩個像素都唔使重配 */
+const CAPTURE_CANVAS_STEP = 64;
 /** 記住用戶揀咗邊個鏡頭，下次唔使再揀 */
 const CAMERA_PREF_KEY = 'qrtrans.camera-device-id';
 
 const STAT_KEYS = [
   'CAPTURE FPS',
+  'CAPTURE MS',
   'DECODE FPS',
   'LOCK',
   'DROPPED',
@@ -52,12 +56,16 @@ interface Region {
 interface PoolWorker {
   worker: Worker;
   busy: boolean;
+  /** 送咗入去、未有回覆嘅請求（worker 死咗要清走） */
+  pendingId: number | null;
 }
 
 interface InFlight {
   region: Region;
   /** 送入 worker 嗰張圖相對原始相機幀嘅縮放比例 */
   scale: number;
+  /** 影嗰陣用緊邊一條鏡頭 stream（換過鏡頭嘅話，舊座標唔再作準） */
+  cameraEpoch: number;
 }
 
 export class ReceiverView {
@@ -69,6 +77,8 @@ export class ReceiverView {
   private readonly againBtn: HTMLButtonElement;
   private readonly downloadBtn: HTMLButtonElement;
   private readonly errorEl: HTMLElement;
+  /** 掃描期間嘅提示（setup 面板收埋咗，寫落 errorEl 用戶睇唔到） */
+  private readonly noticeEl: HTMLElement;
   private readonly video: HTMLVideoElement;
   private readonly cameraPicker: HTMLElement;
   private readonly cameraSelect: HTMLSelectElement;
@@ -88,8 +98,9 @@ export class ReceiverView {
   private readonly inflight = new Map<number, InFlight>();
   private requestId = 0;
 
-  private canvas: HTMLCanvasElement | null = null;
-  private ctx: CanvasRenderingContext2D | null = null;
+  private capture: { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null = null;
+  /** 取幀（drawImage + getImageData）平均幾多毫秒 —— 主線程上面最重嘅一步 */
+  private captureMs = 0;
 
   private roi: Region | null = null;
   /** ROI 係按住幾多格 QR 定出嚟 —— 防止部分偵測令佢愈縮愈細 */
@@ -102,17 +113,26 @@ export class ReceiverView {
   private readonly captureMeter = new RateMeter();
   private readonly decodeMeter = new RateMeter();
 
-  private session: number | null = null;
-  /** 由 DATA 幀自述嘅資料 —— 收到第一幀就有 */
-  private stream: StreamInfo | null = null;
-  /** 由 MANIFEST 幀帶嘅檔案資料 —— 完成前一定要有 */
-  private manifest: Manifest | null = null;
-  private decoder: LtDecoder | null = null;
-  private readonly foreignSessions = new Map<number, number>();
+  private readonly session = new ReceiveSession();
+  /** 呢次掃描已經行到還原嗰步（成功或者失敗都好），下次開鏡頭要由頭嚟 */
+  private completed = false;
+  /** 每次重新開始一次掃描就遞增；還原完嗰陣對唔上就唔好畫結果 */
+  private scanId = 0;
 
   private result: Unpacked | null = null;
+  private resultName = '';
   private objectUrl: string | null = null;
   private running = false;
+  private starting = false;
+  /**
+   * 每次 start / teardown 都遞增。開鏡頭要等權限對話框，期間用戶可能已經
+   * 撳咗停止或者轉咗 tab —— 等完對唔上就即刻收手，唔好喺背後偷偷開住鏡頭。
+   */
+  private epoch = 0;
+  /** 每次換鏡頭遞增（見 InFlight.cameraEpoch） */
+  private cameraEpoch = 0;
+  /** 鏡頭俾系統截斷咗之後已經自動重開過一次 */
+  private recoveredFromEnded = false;
 
   constructor(root: HTMLElement) {
     this.setupEl = must(root, '#recv-setup');
@@ -123,6 +143,7 @@ export class ReceiverView {
     this.againBtn = must(root, '#recv-again');
     this.downloadBtn = must(root, '#recv-download');
     this.errorEl = must(root, '#recv-error');
+    this.noticeEl = must(root, '#recv-notice');
     this.video = must(root, '#camera-video');
     this.cameraPicker = must(root, '#camera-picker');
     this.cameraSelect = must(root, '#camera-select');
@@ -135,7 +156,11 @@ export class ReceiverView {
     this.meta = must(root, '#recv-meta');
     this.stats = new StatsPanel(must(root, '#recv-stats'), STAT_KEYS);
 
-    this.camera = new Camera(this.video, { onFrame: (now) => this.onCameraFrame(now) });
+    this.camera = new Camera(this.video, {
+      onFrame: (now) => this.onCameraFrame(now),
+      onError: (err) => this.fail(`取幀出錯：${errorMessage(err)}`),
+      onEnded: () => void this.recoverCamera(),
+    });
 
     this.startBtn.addEventListener('click', () => void this.start());
     this.stopBtn.addEventListener('click', () => this.stop());
@@ -147,36 +172,79 @@ export class ReceiverView {
   // ── 生命週期 ──────────────────────────────────────────
 
   private async start(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.starting) return;
+    const epoch = ++this.epoch;
+    this.starting = true;
     this.hideError();
     this.startBtn.disabled = true;
 
+    // 停咗再開：之前收到嘅 block 仲喺度就接住收，唔好由頭嚟過（例如
+    // 撳錯停止、或者轉咗去另一個 tab 再返嚟）。發送端真係換咗檔案嘅話，
+    // ReceiveSession 會自己認得出同切換
+    const resume = this.session.decoder !== null && !this.completed;
+    if (!resume) this.resetSession();
+
+    let opened: boolean;
     try {
-      this.resetSession();
       this.spawnPool();
-      await this.camera.start(preferredCameraId() ?? undefined);
-      void this.wakeLock.request();
+      opened = await this.openCamera(epoch);
     } catch (err) {
+      this.starting = false;
+      if (epoch !== this.epoch) return;
       this.teardown();
       this.showError(this.explainCameraError(err));
       this.startBtn.disabled = false;
       return;
     }
+    this.starting = false;
+    // 開緊鏡頭嗰陣已經俾人叫停（stop() 已經收埋 pool 同 UI）
+    if (epoch !== this.epoch) return;
+    if (!opened) {
+      this.teardown();
+      this.startBtn.disabled = false;
+      return;
+    }
 
+    void this.wakeLock.request();
     this.running = true;
-    this.startedAt = performance.now();
+    this.recoveredFromEnded = false;
+    if (!resume) this.startedAt = performance.now();
     this.setupEl.hidden = true;
     this.doneEl.hidden = true;
     this.scanningEl.hidden = false;
+    setMessage(this.noticeEl, '');
 
     const s = this.camera.settings;
-    if (s?.width && s.height) {
-      this.stats.set('CAPTURE FPS', '—');
+    if (!resume && s?.width && s.height) {
       this.progressLabel.textContent = `鏡頭 ${s.width}×${s.height}${s.frameRate ? ` @ ${Math.round(s.frameRate)}fps` : ''} · 搵緊 QR…`;
     }
     this.stats.start();
+    this.updateLiveStats();
     // 一定要喺攞到權限之後先列鏡頭 —— 未授權嘅話 label 全部係空字串
     void this.populateCameraPicker();
+  }
+
+  /**
+   * 開用戶上次揀嗰個鏡頭；嗰個鏡頭已經唔存在（USB 鏡頭拔咗、清過網站
+   * 資料令 deviceId 變咗）就忘記佢，交返畀瀏覽器揀。唔咁做嘅話，每次
+   * 開鏡頭都會用住個死咗嘅 deviceId 失敗，而揀鏡頭嘅選單又要開到鏡頭
+   * 先會出現 —— 用戶會永遠卡死。
+   */
+  private async openCamera(epoch: number): Promise<boolean> {
+    const preferred = preferredCameraId();
+    if (!preferred) return this.camera.start();
+    try {
+      return await this.camera.start(preferred);
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : '';
+      // 權限被拒就唔關揀邊個鏡頭事，試第個都冇用
+      if (name === 'NotAllowedError') throw err;
+      // 等緊嘅時候已經俾人叫停：唔好再開後備鏡頭，否則會喺背後開住個鏡頭
+      if (epoch !== this.epoch) return false;
+      // 個鏡頭已經唔存在就忘記佢；其他錯（例如暫時俾人佔用）就留住個選擇，今次先用預設
+      if (name === 'OverconstrainedError' || name === 'NotFoundError') forgetCameraId();
+      return this.camera.start();
+    }
   }
 
   private async restart(): Promise<void> {
@@ -188,10 +256,12 @@ export class ReceiverView {
   }
 
   stop(): void {
-    if (!this.running && this.pool.length === 0) return;
+    if (!this.running && !this.starting && this.pool.length === 0) return;
+    this.starting = false;
     this.teardown();
     this.stats.stop();
     this.scanningEl.hidden = true;
+    setMessage(this.noticeEl, '');
     // 已經有結果嘅話唔好熄咗個完成畫面
     if (this.doneEl.hidden) {
       this.setupEl.hidden = false;
@@ -199,30 +269,43 @@ export class ReceiverView {
     }
   }
 
+  /** 掃描途中出咗救唔返嘅錯：收皮，返去開始畫面講原因。 */
+  private fail(message: string): void {
+    if (!this.running) return;
+    this.stop();
+    this.showError(message);
+  }
+
   private teardown(): void {
+    this.epoch++;
     this.running = false;
     this.wakeLock.release();
     this.camera.stop();
     for (const pw of this.pool) pw.worker.terminate();
     this.pool = [];
     this.inflight.clear();
-    this.roi = null;
-    this.roiCells = 0;
-    this.roiBox.hidden = true;
+    this.resetRoi();
   }
 
   private resetSession(): void {
-    this.session = null;
-    this.stream = null;
-    this.manifest = null;
-    this.decoder = null;
-    this.foreignSessions.clear();
+    this.session.reset();
+    this.completed = false;
+    this.scanId++;
     this.dropped = 0;
     this.missStreak = 0;
     this.symbolsDecoded = 0;
+    this.captureMs = 0;
     this.requestId = 0;
     this.stats.reset();
     this.progressBar.style.width = '0%';
+    this.progressLabel.textContent = '搵緊 QR…';
+  }
+
+  private resetRoi(): void {
+    this.roi = null;
+    this.roiCells = 0;
+    this.missStreak = 0;
+    this.roiBox.hidden = true;
   }
 
   private spawnPool(): void {
@@ -231,12 +314,42 @@ export class ReceiverView {
       const worker = new Worker(new URL('../workers/decode.worker.ts', import.meta.url), {
         type: 'module',
       });
-      const pw: PoolWorker = { worker, busy: false };
-      worker.onmessage = (e: MessageEvent<DecodeResponse>) => this.onDecodeResult(pw, e.data);
-      worker.onerror = () => {
-        pw.busy = false;
+      const pw: PoolWorker = { worker, busy: false, pendingId: null };
+      worker.onmessage = (e: MessageEvent<DecodeResponse>) => {
+        const msg = e.data;
+        if (msg.type === 'fatal') this.onWorkerFailed(pw, msg.message);
+        else this.onDecodeResult(pw, msg);
       };
+      // 'error' 淨係會喺 worker 載入失敗／爆咗嗰陣嚟一次，之後佢就唔會再覆任何嘢
+      worker.onerror = (e) => this.onWorkerFailed(pw, e.message || '解碼 worker 載入失敗');
       this.pool.push(pw);
+    }
+  }
+
+  /**
+   * 一個解碼 worker 用唔到喇。
+   *
+   * 唔可以淨係將佢標做「唔忙」—— 佢之後永遠唔會再覆，下一幀送入去就會
+   * 變成永遠忙，全部 worker 都死晒之後就每一幀都掉，而畫面上完全冇錯誤，
+   * 睇落同「未對準 QR」一模一樣。
+   */
+  private onWorkerFailed(pw: PoolWorker, reason: string): void {
+    const index = this.pool.indexOf(pw);
+    if (index < 0) return;
+    this.pool.splice(index, 1);
+    if (pw.pendingId !== null) this.inflight.delete(pw.pendingId);
+    pw.worker.terminate();
+    if (this.pool.length > 0) return; // 仲有其他 worker 頂住，繼續掃
+    const message = `${reason}。請重新載入頁面；離線用緊嘅話，連一次網等離線快取補返。`;
+    if (this.running) {
+      this.fail(message);
+    } else if (this.starting) {
+      // 仲開緊鏡頭：等佢開完先講，唔好同 start() 搶住收皮
+      this.epoch++;
+      this.starting = false;
+      this.teardown();
+      this.startBtn.disabled = false;
+      this.showError(message);
     }
   }
 
@@ -292,29 +405,58 @@ export class ReceiverView {
    */
   private async switchCamera(deviceId: string): Promise<void> {
     if (!this.running || !deviceId) return;
-    rememberCameraId(deviceId);
 
     this.cameraSelect.disabled = true;
+    setMessage(this.noticeEl, '');
     try {
-      this.camera.stop();
-      this.roi = null;
-      this.roiCells = 0;
-      this.roiBox.hidden = true;
-      this.missStreak = 0;
-      await this.camera.start(deviceId);
+      this.restartCameraStream();
+      const opened = await this.camera.start(deviceId);
+      if (!opened || !this.running) return;
+      // 真係開到先記住：記低一個開唔到嘅鏡頭，下次一開就會失敗
+      rememberCameraId(deviceId);
     } catch (err) {
-      this.showError(`換鏡頭失敗：${this.explainCameraError(err)}`);
+      if (!this.running) return;
+      setMessage(this.noticeEl, `換鏡頭失敗：${this.explainCameraError(err)}。已經用返預設鏡頭。`);
       // 盡量返返去預設鏡頭，唔好留低一個死咗嘅畫面
       try {
-        await this.camera.start();
-      } catch {
-        this.stop();
+        const opened = await this.camera.start();
+        if (!opened) return;
+      } catch (fallbackErr) {
+        this.fail(this.explainCameraError(fallbackErr));
         return;
       }
     } finally {
       this.cameraSelect.disabled = false;
     }
     await this.populateCameraPicker();
+  }
+
+  /** 停咗目前條鏡頭 stream 準備開過另一條；解碼進度原封不動。 */
+  private restartCameraStream(): void {
+    this.camera.stop();
+    this.cameraEpoch++;
+    this.resetRoi();
+  }
+
+  /**
+   * 鏡頭俾系統截斷咗（例如另一個 app 攞咗鏡頭又放返）。自動重開一次，
+   * 進度照留；再斷就要用戶自己處理。
+   */
+  private async recoverCamera(): Promise<void> {
+    if (!this.running) return;
+    if (this.recoveredFromEnded) {
+      this.fail('鏡頭斷咗（可能俾第個 app 用緊，或者權限被收回）。收到嘅進度仲喺度，再開鏡頭就可以繼續。');
+      return;
+    }
+    this.recoveredFromEnded = true;
+    this.restartCameraStream();
+    setMessage(this.noticeEl, '鏡頭斷咗，重新開緊…');
+    try {
+      const opened = await this.openCamera(this.epoch);
+      if (opened && this.running) setMessage(this.noticeEl, '');
+    } catch (err) {
+      this.fail(`鏡頭斷咗而且開唔返：${this.explainCameraError(err)}。收到嘅進度仲喺度，再開鏡頭就可以繼續。`);
+    }
   }
 
   // ── 取幀 → 解碼 ───────────────────────────────────────
@@ -340,13 +482,17 @@ export class ReceiverView {
     const cw = Math.max(1, Math.round(region.w * scale));
     const ch = Math.max(1, Math.round(region.h * scale));
 
-    const ctx = this.ensureCanvas(cw, ch);
+    const t0 = performance.now();
+    const ctx = this.captureContext(cw, ch);
     ctx.drawImage(this.video, region.x, region.y, region.w, region.h, 0, 0, cw, ch);
     const image = ctx.getImageData(0, 0, cw, ch);
+    const took = performance.now() - t0;
+    this.captureMs = this.captureMs === 0 ? took : this.captureMs * 0.9 + took * 0.1;
 
-    free.busy = true;
     const id = ++this.requestId;
-    this.inflight.set(id, { region, scale });
+    free.busy = true;
+    free.pendingId = id;
+    this.inflight.set(id, { region, scale, cameraEpoch: this.cameraEpoch });
 
     const req: DecodeRequest = {
       type: 'decode',
@@ -358,21 +504,32 @@ export class ReceiverView {
     free.worker.postMessage(req, [image.data.buffer]);
   }
 
-  private ensureCanvas(w: number, h: number): CanvasRenderingContext2D {
-    if (!this.canvas) {
-      this.canvas = document.createElement('canvas');
-      this.ctx = this.canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-      if (!this.ctx) throw new Error('攞唔到取幀用嘅 2D context');
+  /**
+   * 取幀用嘅 canvas，**只會變大、唔會變細**。
+   *
+   * ROI 跟住 zxing 報返嚟嘅角位計，每幀都會郁一兩個像素。每次改
+   * `canvas.width/height` 都會釋放、重配兼清空成個 backing store ——
+   * 實測每幀多蝕 2–3 ms。反正 drawImage / getImageData 都只係用左上角
+   * 嗰舊，canvas 大過需要完全冇問題。
+   */
+  private captureContext(w: number, h: number): CanvasRenderingContext2D {
+    if (!this.capture) {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+      if (!ctx) throw new Error('攞唔到取幀用嘅 2D context');
+      this.capture = { canvas, ctx };
     }
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
+    const { canvas, ctx } = this.capture;
+    if (canvas.width < w || canvas.height < h) {
+      canvas.width = Math.max(canvas.width, roundUp(w, CAPTURE_CANVAS_STEP));
+      canvas.height = Math.max(canvas.height, roundUp(h, CAPTURE_CANVAS_STEP));
     }
-    return this.ctx!;
+    return ctx;
   }
 
-  private onDecodeResult(pw: PoolWorker, msg: DecodeResponse): void {
+  private onDecodeResult(pw: PoolWorker, msg: DecodeResult): void {
     pw.busy = false;
+    pw.pendingId = null;
     const req = this.inflight.get(msg.id);
     this.inflight.delete(msg.id);
     if (!this.running) return;
@@ -381,10 +538,10 @@ export class ReceiverView {
       this.missStreak++;
       if (this.roi && this.missStreak >= ROI_UNLOCK_MISSES) {
         // 用戶郁咗部機／發送端郁咗，返去掃全畫面重新搵
-        this.roi = null;
-        this.roiCells = 0;
-        this.roiBox.hidden = true;
+        this.resetRoi();
       }
+      // 解唔到都要更新統計：瞄緊、失咗鎖、鏡頭有問題嗰陣先最需要睇數
+      this.updateLiveStats();
       return;
     }
 
@@ -396,30 +553,39 @@ export class ReceiverView {
 
     // ROI 只喺「見到至少同以往一樣多格」嗰陣先更新。
     // 否則一個只解到一格嘅畫面就會令 ROI 縮到得嗰格咁細，
-    // 之後永遠掃唔返其餘幾格 —— 一個會自我鎖死嘅陷阱
-    if (req && msg.box && msg.symbols.length >= this.roiCells) {
+    // 之後永遠掃唔返其餘幾格 —— 一個會自我鎖死嘅陷阱。
+    // 換鏡頭之前送出去嘅圖，座標係舊鏡頭嘅，唔可以攞嚟定 ROI
+    if (
+      req &&
+      msg.box &&
+      req.cameraEpoch === this.cameraEpoch &&
+      msg.symbols.length >= this.roiCells
+    ) {
       this.roiCells = msg.symbols.length;
       this.updateRoi(req, msg.box);
     }
 
-    for (const bytes of msg.symbols) this.handleFrame(bytes);
+    for (const bytes of msg.symbols) {
+      this.handleFrame(bytes);
+      if (!this.running) return; // 呢一格已經令傳輸完成，其餘幾格唔使理
+    }
     this.updateLiveStats();
   }
 
   // ── ROI 鎖定 ─────────────────────────────────────────
 
   private updateRoi(req: InFlight, box: Region): void {
+    const vw = this.camera.frameWidth;
+    const vh = this.camera.frameHeight;
+    if (vw === 0 || vh === 0) return;
+
     // box 係喺（已裁剪、已縮放）嗰張圖嘅座標，先換返做原始相機幀座標
     const cx = req.region.x + (box.x + box.w / 2) / req.scale;
     const cy = req.region.y + (box.y + box.h / 2) / req.scale;
     const w = (box.w / req.scale) * ROI_MARGIN;
     const h = (box.h / req.scale) * ROI_MARGIN;
 
-    this.roi = this.clampRegion(
-      { x: cx - w / 2, y: cy - h / 2, w, h },
-      this.camera.frameWidth,
-      this.camera.frameHeight,
-    );
+    this.roi = this.clampRegion({ x: cx - w / 2, y: cy - h / 2, w, h }, vw, vh);
     this.paintRoiBox(this.roi);
   }
 
@@ -455,97 +621,78 @@ export class ReceiverView {
     const frame = decodeFrame(bytes);
     if (!frame) return; // CRC 唔過 / 唔係我哋嘅幀 —— 靜靜哋掉咗佢
 
-    if (frame.kind === 'manifest') {
-      this.handleManifest(frame.sessionId, frame.manifest);
-      return;
-    }
-
-    // v2：DATA 幀自述 blockCount / payloadSize，所以**第一個解到嘅幀就
-    // 可以開始砌**，唔使等 manifest。以前喺等 manifest 期間收到嘅幀
-    // 全部要掉，白白蝕咗成秒鐘嘅資料
-    if (!this.adoptSession(frame.sessionId, frame.stream)) return;
-    if (frame.payload.length !== this.decoder!.blockSize) return;
-
-    this.decoder!.push(frame.seed, frame.payload);
-    if (this.decoder!.isComplete) void this.finish();
+    const outcome = this.session.accept(frame);
+    if (outcome === 'ignored') return;
+    if (outcome === 'started') this.onSessionStarted();
+    if (outcome === 'manifest') this.onManifest();
+    if (this.session.decoder?.isComplete) void this.finish();
   }
 
-  /**
-   * 決定收唔收呢個 session 嘅幀，需要就開一個新 decoder。
-   * 回傳 false 代表呢一幀應該掉咗。
-   */
-  private adoptSession(sessionId: number, stream: StreamInfo): boolean {
-    if (this.session === sessionId) return true;
-
-    if (this.session !== null) {
-      // 已經收緊另一個 session。發送端可能換咗檔案重播 —— 但都可能係
-      // 一個誤解碼，所以要見到幾次先切換，唔好將收咗一半嘅進度扔咗
-      const seen = (this.foreignSessions.get(sessionId) ?? 0) + 1;
-      this.foreignSessions.set(sessionId, seen);
-      if (seen < SESSION_SWITCH_THRESHOLD) return false;
-    }
-
-    this.session = sessionId;
-    this.stream = stream;
-    this.manifest = null; // 新 session，舊檔案資料唔再算數
-    this.decoder = new LtDecoder(stream.blockCount, stream.blockSize);
-    this.foreignSessions.clear();
+  private onSessionStarted(): void {
+    const { sessionId, stream } = this.session;
+    if (sessionId === null || !stream) return;
     this.startedAt = performance.now();
-
-    this.stats.set('SESSION', sessionId.toString(16).toUpperCase().padStart(4, '0'));
+    this.stats.set('SESSION', formatSessionId(sessionId));
     this.stats.set('BLOCK LEN', `${stream.blockSize} B`);
     this.stats.set('PAYLOAD', formatBytes(stream.payloadSize));
     this.progressLabel.textContent = `收緊 ${formatBytes(stream.payloadSize)}…`;
-    return true;
   }
 
-  /**
-   * MANIFEST 幀只帶「完成嗰陣先需要」嘅嘢：檔名、MIME、SHA-256、gzip flag。
-   * 佢**唔會**再開 decoder —— 嗰個責任已經交咗畀 DATA 幀。
-   */
-  private handleManifest(sessionId: number, manifest: Omit<Manifest, 'blockSize'>): void {
-    // 未見過任何 DATA 幀就唔好認 —— blockSize 只有 DATA 幀先知
-    if (this.session !== sessionId || !this.stream) return;
-    if (this.manifest) return; // 已經有咗，之後嘅插播唔使理
-
-    if (manifest.blockCount !== this.stream.blockCount || manifest.payloadSize !== this.stream.payloadSize) {
-      return; // 同 DATA 幀講嘅對唔上，寧可等下一個
-    }
-
-    this.manifest = { ...manifest, blockSize: this.stream.blockSize };
+  private onManifest(): void {
+    const manifest = this.session.manifest;
+    if (!manifest) return;
     this.progressLabel.textContent = `${manifest.fileName} · ${formatBytes(manifest.originalSize)}`;
-
-    // 有可能 block 已經收齊咗，淨係等緊 manifest 先砌得成個檔案
-    if (this.decoder?.isComplete) void this.finish();
+    // manifest 好早就到（每 4–33 格一次）：部機解唔到 gzip 嘅話即刻講，
+    // 唔好等用戶掃足成個檔案先話失敗
+    if (manifest.flags & FLAG_GZIP && !canGunzip()) {
+      setMessage(
+        this.noticeEl,
+        '⚠ 呢個檔案係壓縮咗傳嘅，但呢個瀏覽器唔識解壓（要 iOS 16.4 / Chrome 80 或以上）。請更新瀏覽器，或者換部機接收。',
+      );
+    }
   }
 
   private async finish(): Promise<void> {
-    const decoder = this.decoder;
-    const manifest = this.manifest;
-    if (!decoder) return;
+    if (!this.running) return;
+    const { decoder, manifest } = this.session;
+    if (!decoder?.isComplete) return;
     if (!manifest) {
       // Block 收齊咗但 manifest 未到（細檔案有機會咁）。繼續掃住等 ——
-      // manifest 每 4–32 幀就插播一次，好快就會嚟
+      // manifest 每 4–33 格就插播一次，好快就會嚟
       this.progressLabel.textContent = '資料收齊晒，等緊檔案資料…';
       return;
     }
 
     const elapsed = performance.now() - this.startedAt;
+    const scan = this.scanId;
+    this.completed = true;
+    // 收皮之前寫低最後嘅數字（收皮會清走 ROI 狀態）
+    this.updateLiveStats();
+    // teardown 即刻將 running 設做 false —— 同一個相機幀入面其餘幾格
+    // 就唔會再觸發多次 finish（每次都要成個檔案解壓兼計 SHA-256）
     this.teardown();
     this.stats.stop();
+    this.progressBar.style.width = '100%';
+    this.progressLabel.textContent = '還原緊檔案…';
+    this.stopBtn.disabled = true;
 
     let unpacked: Unpacked;
     try {
       unpacked = await unpackPayload(decoder.assemble(manifest.payloadSize), manifest);
     } catch (err) {
+      if (scan !== this.scanId) return;
+      this.stopBtn.disabled = false;
       this.scanningEl.hidden = true;
       this.setupEl.hidden = false;
       this.startBtn.disabled = false;
-      this.showError(`還原失敗：${err instanceof Error ? err.message : String(err)}`);
+      this.showError(`還原失敗：${errorMessage(err)}`);
       return;
     }
+    this.stopBtn.disabled = false;
+    if (scan !== this.scanId) return; // 還原期間已經開始咗另一次掃描
 
     this.result = unpacked;
+    this.resultName = manifest.fileName;
     this.scanningEl.hidden = true;
     this.doneEl.hidden = false;
 
@@ -575,13 +722,13 @@ export class ReceiverView {
   }
 
   private download(): void {
-    if (!this.result || !this.manifest) return;
+    if (!this.result) return;
     this.revokeUrl();
     this.objectUrl = URL.createObjectURL(this.result.blob);
 
     const a = document.createElement('a');
     a.href = this.objectUrl;
-    a.download = this.manifest.fileName;
+    a.download = this.resultName;
     a.rel = 'noopener';
     document.body.append(a);
     a.click();
@@ -604,12 +751,17 @@ export class ReceiverView {
 
   // ── 統計 ──────────────────────────────────────────────
 
+  /**
+   * 將最新數字寫入統計面板。`StatsPanel.set` 只係改記憶體，真正寫 DOM
+   * 係 250ms 一次，所以每個解碼結果都叫都唔會拖慢解碼。
+   */
   private updateLiveStats(): void {
     const now = performance.now();
     const capture = this.captureMeter.rate(now);
     const decode = this.decodeMeter.rate(now);
 
     this.stats.set('CAPTURE FPS', capture.toFixed(0));
+    this.stats.set('CAPTURE MS', this.captureMs > 0 ? this.captureMs.toFixed(1) : '—', this.captureMs > 8 ? 'hot' : 'plain');
     // 一個相機幀可以帶返幾個符號（發送端排住 grid），所以除咗幀率之外
     // 仲要顯示每幀解到幾多格 —— 嗰個先係真正嘅資料流入倍數
     this.stats.set(
@@ -622,7 +774,7 @@ export class ReceiverView {
     this.stats.set('DROPPED', String(this.dropped));
     this.stats.set('ELAPSED', formatDuration(now - this.startedAt));
 
-    const decoder = this.decoder;
+    const decoder = this.session.decoder;
     if (!decoder) return;
 
     this.stats.set(
@@ -636,9 +788,10 @@ export class ReceiverView {
     // 然後最後一刻彈到 100%（見 LtDecoder.estimatedProgress 嘅註釋）
     const pct = decoder.estimatedProgress * 100;
     this.progressBar.style.width = `${pct.toFixed(1)}%`;
-    if (this.manifest) {
+    const manifest = this.session.manifest;
+    if (manifest && !decoder.isComplete) {
       this.progressLabel.textContent =
-        `${this.manifest.fileName} · 收到 ${decoder.packetsNew} / 約 ${Math.ceil(expectedPackets(decoder.blockCount))} 幀（${pct.toFixed(0)}%）`;
+        `${manifest.fileName} · 收到 ${decoder.packetsNew} / 約 ${Math.ceil(expectedPackets(decoder.blockCount))} 幀（${pct.toFixed(0)}%）`;
     }
   }
 
@@ -658,31 +811,35 @@ export class ReceiverView {
     if (!window.isSecureContext) {
       return '鏡頭需要 HTTPS。請用 https:// 開呢一頁（localhost 例外）。';
     }
-    return err instanceof Error ? err.message : String(err);
+    if (FATAL_CAMERA_ERRORS.has(name)) return '開唔到鏡頭。';
+    return errorMessage(err);
   }
 
   private showError(message: string): void {
-    this.errorEl.textContent = message;
-    this.errorEl.hidden = false;
+    setMessage(this.errorEl, message);
   }
 
   private hideError(): void {
-    this.errorEl.hidden = true;
+    setMessage(this.errorEl, '');
   }
 }
 
+function roundUp(n: number, step: number): number {
+  return Math.ceil(n / step) * step;
+}
+
 /**
- * 記住／讀返用戶揀咗邊個鏡頭。
+ * 記住／讀返／忘記用戶揀咗邊個鏡頭。
  *
- * deviceId 喺同一個 origin 之下係穩定嘅（清 cookie 或者重新授權會變），
- * 所以記得住。萬一變咗，`start()` 嗰陣 `deviceId: {exact}` 會失敗，
- * 我哋就會 fallback 返 facingMode。
+ * deviceId 喺同一個 origin 之下係穩定嘅（清網站資料或者重新授權會變），
+ * 所以記得住。萬一變咗，`openCamera()` 會忘記佢再交返畀瀏覽器揀。
+ * localStorage 喺私隱模式會掟錯，所以全部包住。
  */
 function preferredCameraId(): string | null {
   try {
     return localStorage.getItem(CAMERA_PREF_KEY);
   } catch {
-    return null; // 私隱模式
+    return null;
   }
 }
 
@@ -694,8 +851,10 @@ function rememberCameraId(deviceId: string): void {
   }
 }
 
-function must<T extends HTMLElement>(root: ParentNode, selector: string): T {
-  const el = root.querySelector<T>(selector);
-  if (!el) throw new Error(`搵唔到 DOM 元素：${selector}`);
-  return el;
+function forgetCameraId(): void {
+  try {
+    localStorage.removeItem(CAMERA_PREF_KEY);
+  } catch {
+    // 同上
+  }
 }

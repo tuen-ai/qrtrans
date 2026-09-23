@@ -3,6 +3,8 @@ import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 // 好緊要：zxing-wasm 預設會去 jsDelivr CDN 攞 wasm，喺呢個專案入面
 // 絕對唔可以有外部請求（CSP 都會擋住）。
 import wasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url';
+import { errorMessage } from '../util';
+import { READ_OPTIONS } from './decode-options';
 
 /**
  * 解碼 worker：一張圖入 → QR 內容 bytes 出。
@@ -11,12 +13,17 @@ import wasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url';
  * 單一 worker 追唔到 60fps 嘅相機。主線程完全唔掂 QR 解碼。
  */
 
+// 一開 worker 就 load wasm，而唔係等第一幀先 load：
+//  1. 失敗就即刻話畀主線程知。zxing-wasm 會 cache 住失敗咗嘅 promise，
+//     之後每一幀都會 reject —— 唔講嘅話就變成每幀都「解唔到」，睇落同
+//     「冇對準 QR」一模一樣，用戶永遠唔知係壞咗
+//  2. 順便將 1MB wasm 嘅 compile 提早，第一幀唔使等
 prepareZXingModule({
   overrides: { locateFile: () => wasmUrl },
+  fireImmediately: true,
+}).catch((err: unknown) => {
+  post({ type: 'fatal', message: `QR 解碼程式載入失敗：${errorMessage(err)}` });
 });
-
-/** 一畫面最多搵幾多個 QR（對應發送端最大嘅 3×3 grid）。 */
-const MAX_SYMBOLS = 9;
 
 export interface DecodeRequest {
   type: 'decode';
@@ -27,7 +34,7 @@ export interface DecodeRequest {
   height: number;
 }
 
-export interface DecodeResponse {
+export interface DecodeResult {
   type: 'result';
   id: number;
   /** 解到嘅每個符號嘅原始 bytes（一畫面可以有多個 QR） */
@@ -35,6 +42,14 @@ export interface DecodeResponse {
   /** 所有符號嘅**聯集**範圍（像素），用嚟做 ROI 鎖定 */
   box: { x: number; y: number; w: number; h: number } | null;
 }
+
+/** 呢個 worker 用唔到（wasm load 唔到），主線程應該停用佢。 */
+export interface DecodeFatal {
+  type: 'fatal';
+  message: string;
+}
+
+export type DecodeResponse = DecodeResult | DecodeFatal;
 
 function post(msg: DecodeResponse, transfer: Transferable[] = []): void {
   (self as unknown as Worker).postMessage(msg, transfer);
@@ -49,18 +64,7 @@ self.onmessage = async (event: MessageEvent<DecodeRequest>) => {
       // zxing-wasm 係用 width/height/data 去認 ImageData 嘅，
       // 所以呢個普通物件就夠，唔使真係起一個 ImageData
       { data: msg.data, width: msg.width, height: msg.height } as unknown as ImageData,
-      {
-        formats: ['QRCode'],
-        // 以下全部都係為咗**速度**：追唔到相機幀率就等於資料流失
-        tryHarder: false,
-        tryRotate: false,
-        tryInvert: false,
-        tryDownscale: false,
-        // 一畫面可以排住幾個獨立 QR。實測多符號解碼幾乎唔使額外時間
-        // （2×2 同 1×1 一樣快），所以呢度直接開到 grid 上限
-        maxNumberOfSymbols: MAX_SYMBOLS,
-        binarizer: 'LocalAverage',
-      },
+      READ_OPTIONS,
     );
 
     const hits = results.filter((r) => r.isValid && r.bytes.length > 0);

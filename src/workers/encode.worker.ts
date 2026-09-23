@@ -1,18 +1,15 @@
 import { LtEncoder } from '../protocol/lt-encoder';
-import {
-  encodeManifestFrame,
-  encodeDataFrame,
-  manifestPeriod,
-  type Manifest,
-} from '../protocol/frame';
-import { encodeQrMatrix, getProfile, type ProfileId } from '../render/qr-encode';
+import { encodeManifestFrame, type Manifest } from '../protocol/frame';
+import { FrameSchedule, cellSerial } from '../protocol/schedule';
+import { encodeQrMatrix, getProfile, type ProfileId, type QrProfile } from '../render/qr-encode';
+import { errorMessage } from '../util';
 
 /**
  * 發送端 worker：不停產生 fountain 包 → 編成 QR 模組矩陣 → 送返主線程。
  *
  * 點解要放喺 worker：QR 編碼加 Reed-Solomon 每幀都要一至幾毫秒。放喺
  * 主線程做就一定 jank，QR 閃到唔穩定，相機一掃就掉幀。主線程淨係應該
- * 做一件事：`drawImage`。
+ * 做「將模組寫入 ImageData 再放大畫出嚟」。
  *
  * **可以開幾個。** 每個 worker 只負責 `frameIndex % workerCount === workerId`
  * 嗰批幀，各自數自己嗰條。因為 fountain 包完全獨立、次序亦都無所謂，
@@ -38,30 +35,32 @@ export interface StartMessage {
   grid: number;
 }
 
-export type ToWorker = StartMessage | { type: 'ack' } | { type: 'stop' };
+export type ToWorker = StartMessage | { type: 'ack' };
 
 export interface FrameMessage {
   type: 'frame';
-  /** 第幾幀（全 pool 共用同一個編號空間） */
-  index: number;
   /** 每個 QR 嘅模組邊長 */
   size: number;
   /** grid × grid 個 QR 嘅模組，順序平鋪 */
   modules: Uint8Array;
   grid: number;
-  /** 呢幀入面有幾多格係 manifest（診斷用） */
-  manifestCells: number;
-  /** 呢幀一共載咗幾多 payload byte，用嚟計 goodput */
-  bytes: number;
 }
 
 export type FromWorker = FrameMessage | { type: 'error'; message: string };
 
-let encoder: LtEncoder | null = null;
-let manifestFrame: Uint8Array | null = null;
-let scratch: Uint8Array | null = null;
-let config: StartMessage | null = null;
-let period = 12;
+interface Session {
+  profile: QrProfile;
+  grid: number;
+  workerCount: number;
+  schedule: FrameSchedule;
+  /**
+   * MANIFEST 幀成個 session 都一樣，所以佢嘅 QR 矩陣只需要編一次。
+   * 細檔案嘅 manifest 每 4–5 格就出一次，唔 cache 就等於白白重編四分一嘅格。
+   */
+  manifestModules: Uint8Array;
+}
+
+let session: Session | null = null;
 /** 呢個 worker 下一個要產嘅全域幀編號 */
 let frameIndex = 0;
 let credits = 0;
@@ -77,71 +76,43 @@ function post(msg: FromWorker, transfer: Transferable[] = []): void {
  * 一畫面入面每一格都係一個**完全獨立**嘅 fountain 包。接收端一次過解
  * 晒佢哋，實測多符號解碼幾乎唔使額外時間 —— 即係四個碼一個價。
  */
-function produceFrame(): void {
-  if (!encoder || !config || !manifestFrame || !scratch) return;
-  const profile = getProfile(config.profileId);
-  const grid = config.grid;
+function produceFrame(s: Session): void {
+  const { profile, grid, schedule } = s;
   const cells = grid * grid;
-
-  // 每格用一個唔同嘅全域序號，所以 seed 空間仍然唔會撞
-  const firstSerial = frameIndex * cells;
   const perCell = profile.size * profile.size;
   const modules = new Uint8Array(perCell * cells);
 
-  let manifestCells = 0;
-  let payloadBytes = 0;
-
   for (let cell = 0; cell < cells; cell++) {
-    const serial = firstSerial + cell;
-    // 每 period 個「格」插播一次 manifest，令接收端攞到檔名、MIME 同 SHA-256
-    const isManifest = serial % period === 0;
-    let frameBytes: Uint8Array;
-    if (isManifest) {
-      frameBytes = manifestFrame;
-      manifestCells++;
-    } else {
-      encoder.encodeSeed(serial, scratch);
-      frameBytes = encodeDataFrame(config.sessionId, serial, config.manifest, scratch);
-      payloadBytes += encoder.blockSize;
-    }
-    const matrix = encodeQrMatrix(frameBytes, profile);
-    modules.set(matrix.modules, cell * perCell);
+    const serial = cellSerial(frameIndex, cells, cell);
+    const matrix = schedule.isManifest(serial)
+      ? s.manifestModules
+      : encodeQrMatrix(schedule.frameAt(serial), profile).modules;
+    modules.set(matrix, cell * perCell);
   }
 
-  post(
-    {
-      type: 'frame',
-      index: frameIndex,
-      size: profile.size,
-      modules,
-      grid,
-      manifestCells,
-      bytes: payloadBytes,
-    },
-    [modules.buffer],
-  );
+  post({ type: 'frame', size: profile.size, modules, grid }, [modules.buffer]);
   // 跳去下一個屬於自己嘅編號
-  frameIndex += config.workerCount;
+  frameIndex += s.workerCount;
 }
 
 /**
  * 有 credit 就繼續產幀。每產一幀就讓返控制權出去（`setTimeout(0)`），
- * 否則 worker 會塞住自己嘅 message queue，收唔到 `ack` / `stop`。
+ * 否則 worker 會塞住自己嘅 message queue，收唔到 `ack`。
  */
 function pump(): void {
   if (pumping) return;
   pumping = true;
   const step = () => {
-    if (!encoder || credits <= 0) {
+    if (!session || credits <= 0) {
       pumping = false;
       return;
     }
     try {
-      produceFrame();
+      produceFrame(session);
       credits--;
     } catch (err) {
-      post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
-      encoder = null;
+      post({ type: 'error', message: errorMessage(err) });
+      session = null;
       pumping = false;
       return;
     }
@@ -150,28 +121,37 @@ function pump(): void {
   step();
 }
 
+function startSession(msg: StartMessage): Session {
+  const profile = getProfile(msg.profileId);
+  const encoder = new LtEncoder(msg.payload, msg.manifest.blockSize);
+  const manifestFrame = encodeManifestFrame(msg.sessionId, msg.manifest);
+  if (manifestFrame.length > profile.capacity) {
+    throw new Error(
+      `manifest 幀 ${manifestFrame.length} bytes 塞唔落 ${profile.label}（${profile.capacity} bytes）—— 檔名太長？`,
+    );
+  }
+  const cells = msg.grid * msg.grid;
+  return {
+    profile,
+    grid: msg.grid,
+    workerCount: msg.workerCount,
+    schedule: new FrameSchedule(encoder, manifestFrame, msg.sessionId, msg.manifest, cells),
+    manifestModules: encodeQrMatrix(manifestFrame, profile).modules,
+  };
+}
+
 self.onmessage = (event: MessageEvent<ToWorker>) => {
   const msg = event.data;
 
   if (msg.type === 'start') {
     try {
-      config = msg;
-      const profile = getProfile(msg.profileId);
-      encoder = new LtEncoder(msg.payload, msg.manifest.blockSize);
-      scratch = new Uint8Array(msg.manifest.blockSize);
-      manifestFrame = encodeManifestFrame(msg.sessionId, msg.manifest);
-      if (manifestFrame.length > profile.capacity) {
-        throw new Error(
-          `manifest 幀 ${manifestFrame.length} bytes 塞唔落 ${profile.label}（${profile.capacity} bytes）—— 檔名太長？`,
-        );
-      }
-      period = manifestPeriod(msg.manifest.blockCount);
+      session = startSession(msg);
       frameIndex = msg.workerId;
       credits = msg.prebuffer;
       pump();
     } catch (err) {
-      post({ type: 'error', message: err instanceof Error ? err.message : String(err) });
-      encoder = null;
+      post({ type: 'error', message: errorMessage(err) });
+      session = null;
     }
     return;
   }
@@ -179,14 +159,5 @@ self.onmessage = (event: MessageEvent<ToWorker>) => {
   if (msg.type === 'ack') {
     credits++;
     pump();
-    return;
-  }
-
-  if (msg.type === 'stop') {
-    encoder = null;
-    manifestFrame = null;
-    scratch = null;
-    config = null;
-    credits = 0;
   }
 };

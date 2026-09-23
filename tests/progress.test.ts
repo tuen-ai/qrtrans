@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Prng } from '../src/protocol/prng';
 import { LtEncoder } from '../src/protocol/lt-encoder';
 import { LtDecoder, expectedPackets } from '../src/protocol/lt-decoder';
+import { randomBytes } from './helpers';
 
 /**
  * 進度條行為。
@@ -12,9 +13,7 @@ import { LtDecoder, expectedPackets } from '../src/protocol/lt-decoder';
  */
 
 function transfer(k: number, blockSize: number, dropRate: number, seed: number) {
-  const rng = new Prng(seed);
-  const payload = new Uint8Array(k * blockSize);
-  for (let i = 0; i < payload.length; i++) payload[i] = rng.nextInt(256);
+  const payload = randomBytes(k * blockSize, seed);
 
   const encoder = new LtEncoder(payload, blockSize);
   const decoder = new LtDecoder(encoder.blockCount, blockSize);

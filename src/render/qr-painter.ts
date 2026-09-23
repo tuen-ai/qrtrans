@@ -12,11 +12,57 @@
 /** QR 四邊嘅靜區（模組數）。標準要求 4，少過就有啲解碼器讀唔到。 */
 export const QUIET_MODULES = 4;
 
+/**
+ * 一個像素（RGBA）一個 uint32：白底同不透明黑。
+ *
+ * 用 byte 砌出嚟而唔係寫 `0xff000000` 呢類常數 —— 咁樣唔使理 CPU 係
+ * little- 定 big-endian，寫入 ImageData 嘅 byte 次序永遠啱。
+ */
+const PIXEL = new Uint32Array(new Uint8Array([255, 255, 255, 255, 0, 0, 0, 255]).buffer);
+const WHITE = PIXEL[0]!;
+
+/** `grid × grid` 個碼（連各自嘅靜區）排埋一齊，每邊幾多個模組。 */
+export function gridSideModules(size: number, grid: number): number {
+  return (size + QUIET_MODULES * 2) * grid;
+}
+
+/**
+ * 將 `grid × grid` 個 QR 嘅模組寫入一幅「1 像素 = 1 模組」嘅 RGBA 圖。
+ *
+ * `modules` 入面順序放住每個碼（每個 `size × size`），由左上到右下逐行排。
+ * 每個碼都有自己嘅 4 模組靜區，所以兩個相鄰嘅碼之間自然就有 8 個模組嘅
+ * 白邊 —— 唔使額外留間隔，解碼器分得清。
+ *
+ * 純函數、唔掂 DOM：painter 同測試共用同一份排版，測試先至測到真嘢。
+ * 一個像素一次寫 4 byte（查表，冇分支），比逐個 channel 寫快兩三倍 ——
+ * 呢段喺發送端主線程每幀都行。
+ */
+export function writeGridPixels(out: Uint32Array, size: number, modules: Uint8Array, grid: number): void {
+  const cell = size + QUIET_MODULES * 2;
+  const side = cell * grid;
+  out.fill(WHITE);
+
+  const perCell = size * size;
+  for (let gy = 0; gy < grid; gy++) {
+    for (let gx = 0; gx < grid; gx++) {
+      let src = (gy * grid + gx) * perCell;
+      const originX = gx * cell + QUIET_MODULES;
+      const originY = gy * cell + QUIET_MODULES;
+      for (let my = 0; my < size; my++) {
+        let dst = (originY + my) * side + originX;
+        for (let mx = 0; mx < size; mx++) out[dst++] = PIXEL[modules[src++]! & 1]!;
+      }
+    }
+  }
+}
+
 export class QrPainter {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly offscreen: HTMLCanvasElement;
   private readonly offCtx: CanvasRenderingContext2D;
   private imageData: ImageData | null = null;
+  /** 同 imageData 共用同一條 buffer，一個像素一個 uint32 */
+  private pixels: Uint32Array | null = null;
   private paddedSize = 0;
   private hasFrame = false;
 
@@ -36,46 +82,18 @@ export class QrPainter {
     return this.paddedSize;
   }
 
-  /**
-   * 收到新一幀，寫入離屏 buffer。
-   *
-   * `modules` 入面順序放住 `grid × grid` 個獨立 QR（每個 `size × size`），
-   * 由左上到右下逐行排。每個碼都有自己嘅 4 模組靜區，所以兩個相鄰嘅碼
-   * 之間自然就有 8 個模組嘅白邊 —— 唔使額外留間隔，解碼器分得清。
-   */
+  /** 收到新一幀，寫入離屏 buffer（排版見 `writeGridPixels`）。 */
   setMatrix(size: number, modules: Uint8Array, grid = 1): void {
-    const cell = size + QUIET_MODULES * 2;
-    const padded = cell * grid;
-    if (padded !== this.paddedSize || !this.imageData) {
+    const padded = gridSideModules(size, grid);
+    if (padded !== this.paddedSize || !this.imageData || !this.pixels) {
       this.paddedSize = padded;
       this.offscreen.width = padded;
       this.offscreen.height = padded;
       this.imageData = this.offCtx.createImageData(padded, padded);
+      this.pixels = new Uint32Array(this.imageData.data.buffer);
     }
 
-    const data = this.imageData.data;
-    data.fill(255); // 白底（連 alpha 一齊填成 255）
-
-    const perCell = size * size;
-    for (let gy = 0; gy < grid; gy++) {
-      for (let gx = 0; gx < grid; gx++) {
-        const base = (gy * grid + gx) * perCell;
-        const originX = gx * cell + QUIET_MODULES;
-        const originY = gy * cell + QUIET_MODULES;
-        for (let my = 0; my < size; my++) {
-          const srcRow = base + my * size;
-          const dstRow = (originY + my) * padded + originX;
-          for (let mx = 0; mx < size; mx++) {
-            if (!modules[srcRow + mx]) continue;
-            const o = (dstRow + mx) * 4;
-            data[o] = 0;
-            data[o + 1] = 0;
-            data[o + 2] = 0;
-          }
-        }
-      }
-    }
-
+    writeGridPixels(this.pixels, size, modules, grid);
     this.offCtx.putImageData(this.imageData, 0, 0);
     this.hasFrame = true;
   }
@@ -110,7 +128,7 @@ export class QrPainter {
     this.canvas.style.height = `${css}px`;
   }
 
-  /** 將目前嘅一幀放大畫上顯示 canvas。呢個係主線程每幀唯一要做嘅事。 */
+  /** 將離屏 buffer 放大畫上顯示 canvas（`setMatrix` 之後嘅第二步）。 */
   draw(): void {
     if (!this.hasFrame) return;
     this.ctx.imageSmoothingEnabled = false;

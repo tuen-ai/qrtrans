@@ -2,13 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { Prng } from '../src/protocol/prng';
 import { LtEncoder } from '../src/protocol/lt-encoder';
 import { LtDecoder } from '../src/protocol/lt-decoder';
-
-function randomBytes(n: number, seed: number): Uint8Array {
-  const rng = new Prng(seed);
-  const out = new Uint8Array(n);
-  for (let i = 0; i < n; i++) out[i] = rng.nextInt(256);
-  return out;
-}
+import { deriveIndices, makeSoliton } from '../src/protocol/soliton';
+import { randomBytes } from './helpers';
 
 interface RunResult {
   restored: Uint8Array;
@@ -131,6 +126,53 @@ describe('LT fountain code 端到端', () => {
     }
     expect(decoder.assemble(payload.length)).toEqual(payload);
     expect(decoder.progress).toBe(1);
+  });
+
+  it('冗餘包（內容已經推得出）計 RED 唔計 NEW —— 否則進度條會虛高', () => {
+    const k = 10;
+    const blockSize = 32;
+    const payload = randomBytes(k * blockSize, 21);
+    const encoder = new LtEncoder(payload, blockSize);
+    const soliton = makeSoliton(k);
+    // 搵兩個都係「淨係覆蓋 block 0」嘅 seed：第二個一定冇新資訊
+    const onlyBlock0: number[] = [];
+    for (let seed = 0; onlyBlock0.length < 2 && seed < 100_000; seed++) {
+      const idx = deriveIndices(soliton, seed);
+      if (idx.length === 1 && idx[0] === 0) onlyBlock0.push(seed);
+    }
+    expect(onlyBlock0).toHaveLength(2);
+
+    const decoder = new LtDecoder(k, blockSize);
+    const scratch = new Uint8Array(blockSize);
+    for (const [i, seed] of onlyBlock0.entries()) {
+      encoder.encodeSeed(seed, scratch);
+      expect(decoder.push(seed, scratch.slice())).toBe(i === 0 ? 'new' : 'redundant');
+    }
+    expect(decoder.packetsNew).toBe(1);
+    expect(decoder.packetsRedundant).toBe(1);
+    expect(decoder.packetsDup).toBe(0);
+  });
+
+  it('assemble 出嚟嘅長度啱啱好，而且自己擁有成條 buffer（唔使再抄）', () => {
+    const blockSize = 32;
+    const payload = randomBytes(5 * blockSize - 7, 22);
+    const { restored } = runTransfer(payload, blockSize, 0, 1);
+    expect(restored.length).toBe(payload.length);
+    expect(restored.byteOffset).toBe(0);
+    expect(restored.buffer.byteLength).toBe(payload.length);
+    expect(restored).toEqual(payload);
+  });
+
+  it('assemble 嘅 payloadSize 同 K × blockSize 對唔上就掟錯，唔會靜靜雞截短', () => {
+    const blockSize = 32;
+    const payload = randomBytes(3 * blockSize, 23);
+    const encoder = new LtEncoder(payload, blockSize);
+    const decoder = new LtDecoder(encoder.blockCount, blockSize);
+    const scratch = new Uint8Array(blockSize);
+    while (!decoder.isComplete) decoder.push(encoder.next(scratch), scratch.slice());
+    expect(() => decoder.assemble(3 * blockSize + 1)).toThrow(RangeError);
+    expect(() => decoder.assemble(2 * blockSize)).toThrow(RangeError);
+    expect(decoder.assemble(2 * blockSize + 1)).toHaveLength(2 * blockSize + 1);
   });
 
   it('亂序到達照樣還原（相機掃到嘅次序唔保證）', () => {

@@ -40,11 +40,3 @@ export class Prng {
     return x % n;
   }
 }
-
-/** 一次性 32-bit 混淆函數（同 Prng 內部同一個 finalizer）。 */
-export function mix32(x: number): number {
-  let z = (x + 0x9e3779b9) >>> 0;
-  z = Math.imul(z ^ (z >>> 16), 0x21f0aaad) >>> 0;
-  z = Math.imul(z ^ (z >>> 15), 0x735a2d97) >>> 0;
-  return (z ^ (z >>> 15)) >>> 0;
-}

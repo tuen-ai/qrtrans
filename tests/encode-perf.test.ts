@@ -1,73 +1,73 @@
 import { describe, it, expect } from 'vitest';
-import { encodeQrMatrix, PROFILES } from '../src/render/qr-encode';
-import { Prng } from '../src/protocol/prng';
+import { encodeQrMatrix, PROFILES, type QrProfile } from '../src/render/qr-encode';
+import { randomBytes } from './helpers';
 
 /**
- * QR 編碼速度嘅迴歸門檻。
+ * QR mask 釘死嘅迴歸守衛。
  *
- * 背景：舊實作用 @nuintun/qrcode 並且由佢自動揀 mask pattern。規格要求
- * 試晒 8 個 mask、逐個計罰分再揀最好 —— v40 即係 8 × 177² 次評估。實測
- * 30.7 ms/幀，等於**單核 33 fps 上限**，即係「極速」檔位揀 60fps 根本
- * 追唔到，畫面會重複播舊幀。
+ * 背景：舊實作由編碼器自動揀 mask pattern。規格要求試晒 8 個 mask、逐個
+ * 計罰分再揀最好 —— v40 即係 8 × 177² 次評估。實測 30.7 ms/幀，等於**單核
+ * 33 fps 上限**，「極速」檔位揀 60fps 根本追唔到。釘死 mask 之後 2.3 ms/幀。
  *
- * 換咗 node-qrcode 並釘死 mask 之後：2.3 ms/幀，433 fps 上限。快 13 倍。
- *
- * 呢個測試唔係要量度絕對效能（CI 機器快慢差好遠），而係守住「唔好有人
- * 唔小心改返去自動揀 mask」—— 嗰個係 10 倍以上嘅倒退，但功能完全正常，
- * 淨係得個幀率靜靜雞跌，好難察覺。
+ * 呢個倒退最陰濕嘅地方係**功能完全正常**，淨係幀率靜靜雞跌。以前用計時
+ * 守住，但計時喺 CI 兩邊都會飄：機器慢就誤報，機器快就連自動揀 mask 都
+ * 過到。所以改為直接讀 QR 嘅 format info，睇 mask 係咪真係 4。
  */
 
-function randomBytes(n: number, seed: number): Uint8Array {
-  const rng = new Prng(seed);
-  const out = new Uint8Array(n);
-  for (let i = 0; i < n; i++) out[i] = rng.nextInt(256);
-  return out;
+/** EC 等級喺 format info 入面嘅編碼（ISO/IEC 18004 表 C.1） */
+const EC_BITS = { L: 1, M: 0, Q: 3, H: 2 } as const;
+
+/**
+ * 讀返 QR 左上角嗰份 format info（15 bit，BCH + XOR 0x5412）。
+ * 位置同 node-qrcode 嘅 setupFormatInfo 一樣：第 8 列，由上而下。
+ */
+function readFormatInfo(size: number, modules: Uint8Array): { ec: number; mask: number } {
+  let bits = 0;
+  for (let i = 0; i < 15; i++) {
+    const row = i < 6 ? i : i < 8 ? i + 1 : size - 15 + i;
+    if (modules[row * size + 8]) bits |= 1 << i;
+  }
+  const data = (bits ^ 0x5412) >> 10;
+  return { ec: data >> 3, mask: data & 7 };
 }
 
-function msPerFrame(payload: Uint8Array, profile: (typeof PROFILES)[keyof typeof PROFILES]): number {
+function msPerFrame(payload: Uint8Array, profile: QrProfile): number {
   encodeQrMatrix(payload, profile); // 熱身
-  const N = 30;
+  const n = 20;
   const t0 = performance.now();
-  for (let i = 0; i < N; i++) {
+  for (let i = 0; i < n; i++) {
     payload[0] = i & 0xff;
     encodeQrMatrix(payload, profile);
   }
-  return (performance.now() - t0) / N;
+  return (performance.now() - t0) / n;
 }
 
-describe('QR 編碼效能', () => {
-  it('最密嘅檔位都追得到 60fps，仲要有大量餘裕', () => {
-    const profile = PROFILES.turbo;
-    const ms = msPerFrame(randomBytes(profile.capacity, 1), profile);
-    const ceiling = 1000 / ms;
-    console.log(`極速 v40-L：${ms.toFixed(2)} ms/幀（單核 ${ceiling.toFixed(0)} fps 上限）`);
-
-    // 門檻定喺 8 ms（125 fps）—— 遠鬆過實測嘅 2.3 ms，但一旦有人改返
-    // 去自動揀 mask（30+ ms）就即刻爆
-    expect(ms, '編碼慢咗好多 —— 係咪改返咗自動揀 mask？').toBeLessThan(8);
-    expect(ceiling).toBeGreaterThan(120);
-  });
-
-  it('每個檔位都留到多碼並排嘅餘裕', () => {
+describe('QR 編碼', () => {
+  it('mask 釘死喺 4，而且 EC 等級啱', () => {
+    // 每個檔位試幾個唔同 payload：自動揀嘅話，大約 15% 機會啱啱都揀到 4
     for (const profile of Object.values(PROFILES)) {
-      const ms = msPerFrame(randomBytes(profile.capacity, profile.version), profile);
-      // 2×2 grid 喺 60fps 之下每秒要 240 幀
-      const loadAt2x2 = ms * 240;
-      console.log(
-        `${profile.label}：${ms.toFixed(2)} ms/幀 → 2×2 grid @60fps 用 ${(loadAt2x2 / 10).toFixed(0)}% 個核`,
-      );
-      expect(loadAt2x2, `${profile.label} 追唔到 2×2 grid @60fps`).toBeLessThan(1000);
+      for (let seed = 0; seed < 8; seed++) {
+        const m = encodeQrMatrix(randomBytes(profile.capacity, seed * 31 + profile.version), profile);
+        expect(readFormatInfo(m.size, m.modules), `${profile.label} seed=${seed}`).toEqual({
+          ec: EC_BITS[profile.level],
+          mask: 4,
+        });
+      }
     }
   });
 
-  it('編碼結果穩定：同一個 payload 每次出一樣嘅矩陣', () => {
-    // 釘死 mask 嘅副作用之一係編碼變成純函數 —— 冇咗「揀邊個 mask」
-    // 呢個同內容有關嘅分支
-    const profile = PROFILES.balanced;
-    const payload = randomBytes(profile.capacity, 7);
-    const a = encodeQrMatrix(payload, profile);
-    const b = encodeQrMatrix(payload, profile);
-    expect(a.size).toBe(b.size);
-    expect(a.modules).toEqual(b.modules);
+  it('模組值淨係 0 或 1（painter 靠佢查表）', () => {
+    const m = encodeQrMatrix(randomBytes(PROFILES.balanced.capacity, 1), PROFILES.balanced);
+    expect(m.modules.every((v) => v === 0 || v === 1)).toBe(true);
+  });
+
+  it('記錄每個檔位嘅編碼速度（只係參考，唔做門檻）', () => {
+    for (const profile of Object.values(PROFILES)) {
+      const ms = msPerFrame(randomBytes(profile.capacity, profile.version), profile);
+      console.log(
+        `${profile.label} v${profile.version}-${profile.level}：${ms.toFixed(2)} ms/幀（單核 ${(1000 / ms).toFixed(0)} 個/秒）`,
+      );
+      expect(ms).toBeGreaterThan(0);
+    }
   });
 });

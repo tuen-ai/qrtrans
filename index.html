@@ -122,6 +122,7 @@
             <button class="btn" id="send-fullscreen">全螢幕</button>
             <button class="btn danger" id="send-stop">停止</button>
           </div>
+          <p class="notice" id="send-play-notice" role="status" hidden></p>
           <p class="tip">
             將手機鏡頭對正個 QR，維持成個碼連白邊都喺畫面入面。螢幕亮度較高啲、熄咗自動亮度會穩定好多。
           </p>
@@ -150,7 +151,7 @@
           <div class="stats" id="recv-stats"></div>
           <div class="progress-wrap">
             <div class="progress"><div class="progress-bar" id="recv-progress"></div></div>
-            <span class="progress-label" id="recv-progress-label">等緊 manifest…</span>
+            <span class="progress-label" id="recv-progress-label">搵緊 QR…</span>
           </div>
           <div class="camera-stage">
             <video id="camera-video" playsinline muted autoplay></video>
@@ -159,6 +160,7 @@
           <div class="actions">
             <button class="btn danger" id="recv-stop">停止</button>
           </div>
+          <p class="notice" id="recv-notice" role="status" hidden></p>
         </div>
 
         <div class="panel done" id="recv-done" hidden>

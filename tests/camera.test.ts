@@ -49,16 +49,30 @@ class LeakyVideo {
   }
 }
 
-function fakeTrack() {
-  return { stop: () => {}, getSettings: () => ({ width: 640, height: 480, frameRate: 30 }) };
+/** 假 track：記住有冇被 stop（相機指示燈熄唔熄就睇佢），可以派 'ended'。 */
+class FakeTrack extends EventTarget {
+  stopped = false;
+  constructor(private readonly settings: MediaTrackSettings = { width: 640, height: 480, frameRate: 30 }) {
+    super();
+  }
+  stop(): void {
+    this.stopped = true;
+  }
+  getSettings(): MediaTrackSettings {
+    return this.settings;
+  }
 }
 
-function installFakeMediaDevices(): void {
-  const track = fakeTrack();
-  const stream = {
-    getTracks: () => [track],
-    getVideoTracks: () => [track],
-  };
+function fakeStream(track = new FakeTrack()) {
+  return { track, getTracks: () => [track], getVideoTracks: () => [track] };
+}
+
+function fakeTrack() {
+  return new FakeTrack();
+}
+
+function installFakeMediaDevices(): FakeTrack {
+  const stream = fakeStream();
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
     value: {
@@ -66,6 +80,25 @@ function installFakeMediaDevices(): void {
       hardwareConcurrency: 4,
     },
   });
+  return stream.track;
+}
+
+/** getUserMedia 要等我哋手動放行 —— 模擬權限對話框彈咗出嚟未撳。 */
+function installDeferredMediaDevices() {
+  const calls: Array<{ resolve: () => void; track: FakeTrack }> = [];
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () =>
+          new Promise((resolve) => {
+            const stream = fakeStream();
+            calls.push({ resolve: () => resolve(stream), track: stream.track });
+          }),
+      },
+    },
+  });
+  return calls;
 }
 
 const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -113,8 +146,8 @@ describe('Camera 生命週期', () => {
     camera.stop();
   });
 
-  it('stop() 之後唔會再有 onFrame', async () => {
-    installFakeMediaDevices();
+  it('stop() 之後唔會再有 onFrame，而且真係熄咗鏡頭', async () => {
+    const track = installFakeMediaDevices();
     const video = new LeakyVideo();
     let frames = 0;
     const camera = new Camera(video as unknown as HTMLVideoElement, {
@@ -124,11 +157,92 @@ describe('Camera 生命週期', () => {
     });
 
     await camera.start();
+    expect(video.srcObject).not.toBeNull();
     camera.stop();
     frames = 0;
     video.flush();
     video.flush();
     expect(frames).toBe(0);
+    // 冇逐條 track stop 嘅話，相機指示燈會一直著住
+    expect(track.stopped).toBe(true);
+    expect(video.srcObject).toBeNull();
+  });
+
+  it('開緊鏡頭（等緊權限）嗰陣 stop()：攞返嚟嘅 stream 要即刻熄，唔可以喺背後開住', async () => {
+    const calls = installDeferredMediaDevices();
+    const video = new LeakyVideo();
+    let frames = 0;
+    const camera = new Camera(video as unknown as HTMLVideoElement, { onFrame: () => frames++ });
+
+    const starting = camera.start();
+    await Promise.resolve();
+    expect(calls).toHaveLength(1);
+    camera.stop(); // 用戶轉咗 tab / 撳咗停止
+    calls[0]!.resolve();
+
+    expect(await starting).toBe(false);
+    expect(calls[0]!.track.stopped).toBe(true);
+    expect(video.srcObject).toBeNull();
+    video.flush();
+    expect(frames).toBe(0);
+  });
+
+  it('兩次 start 重疊：只會留低一條 stream，舊嗰條會熄', async () => {
+    const calls = installDeferredMediaDevices();
+    const video = new LeakyVideo();
+    const camera = new Camera(video as unknown as HTMLVideoElement, { onFrame: () => {} });
+
+    const first = camera.start();
+    const second = camera.start();
+    await Promise.resolve();
+    expect(calls).toHaveLength(2);
+    calls[1]!.resolve();
+    calls[0]!.resolve();
+
+    expect(await second).toBe(true);
+    expect(await first).toBe(false);
+    expect(calls[0]!.track.stopped).toBe(true);
+    expect(calls[1]!.track.stopped).toBe(false);
+    camera.stop();
+    expect(calls[1]!.track.stopped).toBe(true);
+  });
+
+  it('onFrame 掟錯唔會令取幀迴圈死咗，錯誤交畀 onError', async () => {
+    installFakeMediaDevices();
+    const video = new LeakyVideo();
+    let frames = 0;
+    const errors: unknown[] = [];
+    const camera = new Camera(video as unknown as HTMLVideoElement, {
+      onFrame: () => {
+        frames++;
+        if (frames === 2) throw new Error('boom');
+      },
+      onError: (err) => errors.push(err),
+    });
+
+    await camera.start();
+    for (let i = 0; i < 5; i++) video.flush();
+    expect(frames).toBe(5);
+    expect(errors).toHaveLength(1);
+    camera.stop();
+  });
+
+  it('track 俾系統截斷咗會通知；我哋自己 stop 就唔會', async () => {
+    const track = installFakeMediaDevices();
+    const video = new LeakyVideo();
+    let ended = 0;
+    const camera = new Camera(video as unknown as HTMLVideoElement, {
+      onFrame: () => {},
+      onEnded: () => ended++,
+    });
+
+    await camera.start();
+    track.dispatchEvent(new Event('ended'));
+    expect(ended).toBe(1);
+
+    camera.stop();
+    track.dispatchEvent(new Event('ended'));
+    expect(ended).toBe(1);
   });
 
   it('相機約束用階梯逐級降級，並記低實際攞到嗰級', async () => {
@@ -255,7 +369,7 @@ describe('鏡頭揀選', () => {
     // 用 ideal 嘅話瀏覽器可以照樣揀第二個鏡頭 —— 用戶明明揀咗主鏡
     // 結果又係超廣角，仲衰過冇得揀
     const attempts: MediaTrackConstraints[] = [];
-    const track = { stop: () => {}, getSettings: () => ({ deviceId: 'main' }) };
+    const track = new FakeTrack({ deviceId: 'main' });
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
       value: {
@@ -281,7 +395,7 @@ describe('鏡頭揀選', () => {
 
   it('冇指定 deviceId 就用 facingMode 交返畀瀏覽器揀', async () => {
     const attempts: MediaTrackConstraints[] = [];
-    const track = { stop: () => {}, getSettings: () => ({}) };
+    const track = new FakeTrack({});
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
       value: {

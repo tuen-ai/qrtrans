@@ -6,8 +6,8 @@ import { xorInto } from './xor';
  *
  * 佢係一個**無限**噴泉：`next()` 可以永遠叫落去，每次出一個新嘅隨機組合包。
  * 因為冇回傳通道（相機睇住個畫面，冇嘢可以應機），所以我哋唔知接收端收到幾多、
- * 掉咗邊啲 —— fountain code 嘅重點就係「唔使知」：接收端收夠大約 1.05 × K
- * 個包（任何組合都得）就砌得返成個檔案。
+ * 掉咗邊啲 —— fountain code 嘅重點就係「唔使知」：接收端收夠大約
+ * `expectedPackets(K)`（≈ 1.08 × K + 25）個包（任何組合都得）就砌得返成個檔案。
  */
 export class LtEncoder {
   readonly blockCount: number;

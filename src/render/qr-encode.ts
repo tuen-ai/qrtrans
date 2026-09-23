@@ -113,8 +113,8 @@ export function encodeQrMatrix(payload: Uint8Array, profile: QrProfile): QrMatri
     maskPattern: PINNED_MASK,
   });
 
-  // node-qrcode 已經係「1 byte = 1 模組」嘅平面陣列，同我哋要嘅格式一致。
-  // 抄一份出嚟先 transfer 得去主線程（原本嗰個係庫內部持有）
-  const size = qr.modules.size;
-  return { size, modules: Uint8Array.from(qr.modules.data) };
+  // node-qrcode 已經係「1 byte = 1 模組（0／1）」嘅平面陣列，同我哋要嘅格式
+  // 一致。每次 create 都係新配嘅 BitMatrix，return 咗之後庫唔會再掂佢，
+  // 所以直接交出去，唔使再抄一份
+  return { size: qr.modules.size, modules: qr.modules.data };
 }

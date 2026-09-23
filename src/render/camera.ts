@@ -27,6 +27,28 @@ type RvfcVideo = HTMLVideoElement & {
 export interface CameraOptions {
   /** 每個相機幀叫一次。`now` 係 `performance.now()` 時間軸。 */
   onFrame(now: number): void;
+  /**
+   * `onFrame` 掟咗錯。取幀迴圈**會照行**（唔會因為一次錯就靜靜雞死咗），
+   * 由呼叫者決定要唔要停。
+   */
+  onError?(err: unknown): void;
+  /**
+   * 鏡頭俾瀏覽器／系統截斷咗：權限被收回、USB 鏡頭拔咗、第個 app 搶咗
+   * 鏡頭……我哋自己 `stop()` 唔會觸發呢個。唔處理嘅話畫面會凍結喺最後
+   * 一幀，睇落仲喺度掃，其實乜都收唔到。
+   */
+  onEnded?(): void;
+}
+
+/** 呢幾種錯誤再試幾多次都冇用（權限、冇鏡頭、鏡頭俾人佔用），唔好逐級降級再試。 */
+export const FATAL_CAMERA_ERRORS: ReadonlySet<string> = new Set([
+  'NotAllowedError',
+  'NotFoundError',
+  'NotReadableError',
+]);
+
+function stopTracks(stream: MediaStream | null): void {
+  for (const track of stream?.getTracks() ?? []) track.stop();
 }
 
 export interface CameraOption {
@@ -101,6 +123,11 @@ export class Camera {
   private running = false;
   /** 每次 start 遞增；舊 rVFC 鏈見到對唔上就會自行終止 */
   private generation = 0;
+  /**
+   * 每次 start / stop 都遞增。`start()` 要 await 權限對話框同相機協商，
+   * 期間 `stop()` 咗嘅話，攞返嚟嘅 stream 要即刻熄，唔可以開住個鏡頭。
+   */
+  private startSeq = 0;
   /** 實際協商到嘅組合，顯示畀用戶睇 */
   private negotiated = '';
 
@@ -108,10 +135,6 @@ export class Camera {
     private readonly video: HTMLVideoElement,
     private readonly options: CameraOptions,
   ) {}
-
-  get isRunning(): boolean {
-    return this.running;
-  }
 
   get frameWidth(): number {
     return this.video.videoWidth;
@@ -136,23 +159,45 @@ export class Camera {
    *
    * 畀咗 `deviceId` 就用嗰個實體鏡頭；冇就交返畀瀏覽器用 `facingMode`
    * 揀（多鏡頭手機好多時會揀到超廣角，所以 UI 會鼓勵用戶自己揀）。
+   *
+   * 回傳 `false` 代表開到一半俾 `stop()`（或者另一次 `start()`）取消咗 ——
+   * 例如用戶喺權限對話框彈出嚟嗰陣轉咗 tab。嗰陣唔會留低任何開住嘅鏡頭。
    */
-  async start(deviceId?: string): Promise<void> {
-    if (this.running) return;
+  async start(deviceId?: string): Promise<boolean> {
+    if (this.running) return true;
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('呢個瀏覽器唔支援相機（getUserMedia）。需要 HTTPS 同一個正常瀏覽器。');
     }
 
-    this.stream = await this.openBestStream(deviceId);
+    const seq = ++this.startSeq;
+    const stream = await this.openBestStream(deviceId);
+    if (seq !== this.startSeq) {
+      stopTracks(stream);
+      return false;
+    }
 
-    this.video.srcObject = this.stream;
+    this.releaseStream(); // 保險：唔好留低一條冇人記住嘅舊 stream
+    this.stream = stream;
+    this.video.srcObject = stream;
     this.video.setAttribute('playsinline', ''); // iOS：唔好自動全螢幕播
-    await this.video.play();
+    try {
+      await this.video.play();
+    } catch (err) {
+      if (seq !== this.startSeq) return false; // stop() 已經收咗皮
+      this.releaseStream();
+      throw err;
+    }
+    if (seq !== this.startSeq) return false;
 
     // 對焦交畀相機自己 —— 動態 QR 距離唔變，連續自動對焦通常最穩
     this.running = true;
     this.generation++;
-    this.pump(this.generation);
+    const gen = this.generation;
+    stream.getVideoTracks()[0]?.addEventListener?.('ended', () => {
+      if (this.running && gen === this.generation) this.options.onEnded?.();
+    });
+    this.pump(gen);
+    return true;
   }
 
   /**
@@ -202,10 +247,7 @@ export class Camera {
         lastError = err;
         // OverconstrainedError 代表呢級太苛刻，試下一級。
         // 但權限被拒／冇鏡頭就再試都冇用，即刻掟返出去
-        const name = err instanceof DOMException ? err.name : '';
-        if (name === 'NotAllowedError' || name === 'NotFoundError' || name === 'NotReadableError') {
-          throw err;
-        }
+        if (err instanceof DOMException && FATAL_CAMERA_ERRORS.has(err.name)) throw err;
       }
     }
     throw lastError instanceof Error ? lastError : new Error('開唔到鏡頭');
@@ -224,11 +266,14 @@ export class Camera {
   private pump(gen: number): void {
     const video = this.video as RvfcVideo;
 
+    // 兩條路都係**先掛下一個 callback、再處理呢一幀**：處理途中掟錯嘅話，
+    // 迴圈都唔會斷。倒轉嚟做，一次錯就會令取幀永久停低，而鏡頭仲開住、
+    // 畫面仲郁緊，完全睇唔出壞咗
     if (typeof video.requestVideoFrameCallback === 'function') {
       const step = (now: number) => {
         if (!this.running || gen !== this.generation) return;
-        this.options.onFrame(now);
         this.handle = video.requestVideoFrameCallback!(step);
+        this.deliver(now);
       };
       this.handle = video.requestVideoFrameCallback(step);
       return;
@@ -237,10 +282,19 @@ export class Camera {
     // 後備（舊 Safari）：rAF 會重複解同一幀，但總好過完全用唔到
     const step = (now: number) => {
       if (!this.running || gen !== this.generation) return;
-      this.options.onFrame(now);
       this.rafId = requestAnimationFrame(step);
+      this.deliver(now);
     };
     this.rafId = requestAnimationFrame(step);
+  }
+
+  private deliver(now: number): void {
+    try {
+      this.options.onFrame(now);
+    } catch (err) {
+      if (this.options.onError) this.options.onError(err);
+      else console.error(err);
+    }
   }
 
   /** 攞到嘅係階梯上邊一級（診斷用）。 */
@@ -249,6 +303,8 @@ export class Camera {
   }
 
   stop(): void {
+    // 作廢任何開緊嘅 start()
+    this.startSeq++;
     this.running = false;
     // 遞增之後，任何仲排住隊嘅 callback 都會即刻自我了斷
     this.generation++;
@@ -264,8 +320,12 @@ export class Camera {
       this.rafId = null;
     }
 
+    this.releaseStream();
+  }
+
+  private releaseStream(): void {
     // 一定要逐條 track stop，否則相機指示燈會繼續著
-    for (const track of this.stream?.getTracks() ?? []) track.stop();
+    stopTracks(this.stream);
     this.stream = null;
     this.video.srcObject = null;
   }

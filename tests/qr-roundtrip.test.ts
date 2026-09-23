@@ -1,79 +1,22 @@
-import { describe, it, expect, beforeAll } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
+import { describe, it, expect } from 'vitest';
+import { readBarcodes } from 'zxing-wasm/reader';
 import { encodeQrMatrix, PROFILES, type QrMatrix, type QrProfile } from '../src/render/qr-encode';
-import { Prng } from '../src/protocol/prng';
 import { encodeDataFrame, decodeFrame } from '../src/protocol/frame';
+import { READ_OPTIONS } from '../src/workers/decode-options';
+import { decodeImage, initZxing, randomBytes, renderQr } from './helpers';
 
 /**
  * 成個系統最高風險嘅一段：任意二進位 → QR → 光學 → 解碼 → 一模一樣嘅二進位。
  *
  * 呢度冇真相機，但我哋驗證咗編碼器同解碼器之間嘅**位元合約**：
  * byte mode 冇被當成文字、冇多咗 ECI header、容量數字啱、
- * zxing 嘅 `.bytes` 係原封不動嘅原始 bytes。
+ * zxing 嘅 `.bytes` 係原封不動嘅原始 bytes。解碼設定同接收端 worker 一模一樣。
  * 相機噪聲交畀 QR 本身嘅 Reed-Solomon 同我哋嘅 CRC 處理。
  */
 
-const require = createRequire(import.meta.url);
-
-beforeAll(() => {
-  // 自我托管 wasm —— 預設會去 jsDelivr CDN 攞，喺呢個專案入面絕對唔可以
-  const wasmPath = require.resolve('zxing-wasm/reader/zxing_reader.wasm');
-  const wasmBinary = readFileSync(wasmPath);
-  prepareZXingModule({
-    overrides: {
-      wasmBinary: wasmBinary.buffer.slice(
-        wasmBinary.byteOffset,
-        wasmBinary.byteOffset + wasmBinary.byteLength,
-      ) as ArrayBuffer,
-    },
-  });
-});
-
-/** 將模組矩陣畫成一張乾淨嘅 RGBA 圖（白底黑碼 + quiet zone）。 */
-function renderToImageData(matrix: QrMatrix, scale: number, quietModules = 4) {
-  const { size, modules } = matrix;
-  const side = (size + quietModules * 2) * scale;
-  const data = new Uint8ClampedArray(side * side * 4).fill(255);
-
-  for (let my = 0; my < size; my++) {
-    for (let mx = 0; mx < size; mx++) {
-      if (!modules[my * size + mx]) continue;
-      const px0 = (mx + quietModules) * scale;
-      const py0 = (my + quietModules) * scale;
-      for (let py = py0; py < py0 + scale; py++) {
-        let o = (py * side + px0) * 4;
-        for (let px = 0; px < scale; px++) {
-          data[o] = 0;
-          data[o + 1] = 0;
-          data[o + 2] = 0;
-          o += 4;
-        }
-      }
-    }
-  }
-  return { data, width: side, height: side, colorSpace: 'srgb' as const };
-}
-
 async function decodeMatrix(matrix: QrMatrix, scale = 3): Promise<Uint8Array | null> {
-  const image = renderToImageData(matrix, scale);
-  const results = await readBarcodes(image as unknown as ImageData, {
-    formats: ['QRCode'],
-    tryHarder: false,
-    tryRotate: false,
-    tryInvert: false,
-    maxNumberOfSymbols: 1,
-  });
-  const hit = results.find((r) => r.isValid);
-  return hit ? hit.bytes : null;
-}
-
-function randomBytes(n: number, seed: number): Uint8Array {
-  const rng = new Prng(seed);
-  const out = new Uint8Array(n);
-  for (let i = 0; i < n; i++) out[i] = rng.nextInt(256);
-  return out;
+  const symbols = await decodeImage(renderQr(matrix, scale));
+  return symbols[0] ?? null;
 }
 
 describe('QR 二進位往返', () => {
@@ -147,13 +90,9 @@ describe('QR 二進位往返', () => {
     // 用滿載 payload 測：如果編碼器插咗 ECI，容量就會唔夠，encode 會掟錯
     const profile = PROFILES.turbo;
     const payload = randomBytes(profile.capacity, 7);
-    const matrix = encodeQrMatrix(payload, profile);
-    const image = renderToImageData(matrix, 3);
-    const results = await readBarcodes(image as unknown as ImageData, {
-      formats: ['QRCode'],
-      tryHarder: false,
-      maxNumberOfSymbols: 1,
-    });
+    initZxing();
+    const image = renderQr(encodeQrMatrix(payload, profile), 3);
+    const results = await readBarcodes(image as unknown as ImageData, READ_OPTIONS);
     expect(results[0]?.hasECI).toBe(false);
   });
 });

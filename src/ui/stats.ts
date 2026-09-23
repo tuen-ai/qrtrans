@@ -23,10 +23,7 @@ export class StatsPanel {
   private readonly cells = new Map<string, Cell>();
   private timer: number | null = null;
 
-  constructor(
-    private readonly container: HTMLElement,
-    keys: readonly string[],
-  ) {
+  constructor(container: HTMLElement, keys: readonly string[]) {
     container.replaceChildren();
     for (const key of keys) {
       const cell = document.createElement('div');
@@ -93,12 +90,6 @@ export class StatsPanel {
       cell.tone = 'plain';
     }
     this.flush();
-  }
-
-  destroy(): void {
-    this.stop();
-    this.container.replaceChildren();
-    this.cells.clear();
   }
 }
 

@@ -181,15 +181,24 @@ export class LtDecoder {
   /**
    * 砌返個 payload。淨係喺 `isComplete` 之後先叫得。
    * `payloadSize` 用嚟切走最後一個 block 嘅補零。
+   *
+   * 直接配啱啱好 `payloadSize` 咁長、自己擁有成條 buffer 嘅陣列 ——
+   * 完成嗰一刻係手機記憶體最緊張嘅時候，唔好再多抄一份。
    */
-  assemble(payloadSize: number): Uint8Array {
+  assemble(payloadSize: number): Uint8Array<ArrayBuffer> {
     if (!this.isComplete) {
       throw new Error('仲未收齊所有 block，唔砌得');
     }
-    const out = new Uint8Array(this.blockCount * this.blockSize);
-    for (let i = 0; i < this.blockCount; i++) {
-      out.set(this.solved[i]!, i * this.blockSize);
+    const full = this.blockCount * this.blockSize;
+    if (payloadSize > full || payloadSize <= full - this.blockSize) {
+      throw new RangeError(`payloadSize ${payloadSize} 同 ${this.blockCount} × ${this.blockSize} 對唔上`);
     }
-    return out.subarray(0, payloadSize);
+    const out = new Uint8Array(payloadSize);
+    for (let i = 0; i < this.blockCount; i++) {
+      const offset = i * this.blockSize;
+      const block = this.solved[i]!;
+      out.set(offset + block.length <= payloadSize ? block : block.subarray(0, payloadSize - offset), offset);
+    }
+    return out;
   }
 }

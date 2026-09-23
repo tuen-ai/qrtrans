@@ -11,8 +11,17 @@ import {
   decodeFrame,
   DATA_FRAME_OVERHEAD,
   FLAG_GZIP,
+  MAX_BLOCK_COUNT,
+  MAX_ORIGINAL_SIZE,
   type Manifest,
 } from '../src/protocol/frame';
+
+/** 改完 byte 之後重新計 CRC —— 用嚟測「CRC 啱但內容唔啱」嘅防線。 */
+function reseal(frame: Uint8Array): Uint8Array {
+  const end = frame.length - 4;
+  new DataView(frame.buffer, frame.byteOffset).setUint32(end, crc32(frame, 0, end), true);
+  return frame;
+}
 
 /** 短 SHA-256（黃金向量用）。 */
 function sha256Hex(bytes: Uint8Array): string {
@@ -293,6 +302,77 @@ describe('幀格式', () => {
     expect(decodeFrame(new Uint8Array(4))).toBeNull();
     expect(decodeFrame(new Uint8Array(0))).toBeNull();
     expect(decodeFrame(frame.subarray(0, 6))).toBeNull();
+  });
+
+  it('CRC 啱但版本或者類型唔啱，都要拒', () => {
+    // 逐 bit 翻轉嗰個測試永遠都會連 CRC 一齊搞爛，所以根本行唔到版本檢查
+    const frame = encodeDataFrame(1, 2, { blockCount: 1, payloadSize: 32 }, new Uint8Array(32));
+    expect(decodeFrame(reseal(frame.slice()))).not.toBeNull(); // reseal 本身冇搞錯
+    for (const version of [0, 1, 3, 15]) {
+      const f = frame.slice();
+      f[1] = (version << 4) | 1;
+      expect(decodeFrame(reseal(f)), `version ${version}`).toBeNull();
+    }
+    const unknownType = frame.slice();
+    unknownType[1] = (2 << 4) | 5;
+    expect(decodeFrame(reseal(unknownType))).toBeNull();
+  });
+
+  it('manifest 嘅長度欄位出界（CRC 啱）要拒', () => {
+    const m = encodeManifestFrame(1, { ...manifest, fileName: 'a', mimeType: 'b' });
+    const nameLenAt = 4 + 4 + 4 + 4 + 1 + 32;
+    expect(m[nameLenAt]).toBe(1);
+    const longName = m.slice();
+    longName[nameLenAt] = 200;
+    expect(decodeFrame(reseal(longName))).toBeNull();
+    const longMime = m.slice();
+    longMime[nameLenAt + 2] = 200;
+    expect(decodeFrame(reseal(longMime))).toBeNull();
+    // 截走 mime 長度嗰個 byte
+    expect(decodeFrame(reseal(m.slice(0, nameLenAt + 2 + 4)))).toBeNull();
+  });
+
+  it('K 大到離譜嘅 DATA 幀要拒 —— CRC 啱都唔收（防接收端配爆記憶體）', () => {
+    // CRC-32 唔係認證：特登砌一個幀好容易。接收端會照第一個 DATA 幀講嘅
+    // K 開解碼器，K = 2^32-1 會即刻掟 RangeError，二百萬就會卡死幾秒兼食幾百 MB
+    const block = new Uint8Array(64);
+    const huge = { blockCount: 0xffffffff, payloadSize: 0xffffffff };
+    expect(decodeFrame(encodeDataFrame(1, 2, huge, new Uint8Array(1)))).toBeNull();
+    const tooMany = { blockCount: MAX_BLOCK_COUNT + 1, payloadSize: (MAX_BLOCK_COUNT + 1) * 64 };
+    expect(decodeFrame(encodeDataFrame(1, 2, tooMany, block))).toBeNull();
+    // 啱啱喺上限就要收
+    const atCap = { blockCount: MAX_BLOCK_COUNT, payloadSize: MAX_BLOCK_COUNT * 64 };
+    expect(decodeFrame(encodeDataFrame(1, 2, atCap, block))).not.toBeNull();
+    // block 細過 4 bytes（LtEncoder 嘅下限）亦唔可能係真嘅
+    expect(decodeFrame(encodeDataFrame(1, 2, { blockCount: 1, payloadSize: 3 }, new Uint8Array(3)))).toBeNull();
+  });
+
+  it('manifest 嘅 K、原檔大細唔合理都要拒', () => {
+    const decode = (m: Partial<Manifest>) => decodeFrame(encodeManifestFrame(1, { ...manifest, ...m }));
+    expect(decode({ blockCount: MAX_BLOCK_COUNT + 1 })).toBeNull();
+    expect(decode({ originalSize: MAX_ORIGINAL_SIZE + 1 })).toBeNull();
+    expect(decode({ originalSize: 0 })).toBeNull();
+    // 冇壓縮嘅話原檔就係 payload，兩個數唔同就一定有嘢錯
+    expect(decode({ flags: 0, originalSize: manifest.payloadSize + 1 })).toBeNull();
+    expect(decode({ flags: 0, originalSize: manifest.payloadSize })).not.toBeNull();
+    // 有壓縮嘅話原檔可以大過 payload
+    expect(decode({ flags: FLAG_GZIP, originalSize: manifest.payloadSize * 10 })).not.toBeNull();
+  });
+
+  it('長中文檔名截短嗰陣保留副檔名', () => {
+    // 85 個中文字就爆 255 bytes，而 macOS / Windows 容許長好多 —— 直接截尾
+    // 會斬走 .pdf，接收端下載落嚟就開唔到
+    const name = '會議紀錄'.repeat(30) + '.pdf';
+    const out = decodeFrame(encodeManifestFrame(1, { ...manifest, fileName: name }));
+    if (out?.kind !== 'manifest') throw new Error('應該解到 manifest');
+    const got = out.manifest.fileName;
+    expect(got.endsWith('.pdf')).toBe(true);
+    expect(new TextEncoder().encode(got).length).toBeLessThanOrEqual(255);
+    expect(name.startsWith(got.slice(0, -4))).toBe(true);
+    // 冇副檔名、或者副檔名長到唔似副檔名，就照舊截尾
+    const noExt = decodeFrame(encodeManifestFrame(1, { ...manifest, fileName: '中'.repeat(100) }));
+    if (noExt?.kind !== 'manifest') throw new Error('應該解到 manifest');
+    expect(noExt.manifest.fileName).toBe('中'.repeat(85));
   });
 
   it('超長檔名會安全截斷，唔會切爛 UTF-8 codepoint', () => {

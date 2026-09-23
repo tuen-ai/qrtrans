@@ -46,7 +46,9 @@ window.addEventListener('hashchange', () => {
 const initial = location.hash.slice(1);
 setMode(initial === 'receive' ? 'receive' : 'send');
 
-// 頁面收起或者關閉都要即刻放開相機 —— 唔好留住個綠燈著住
+// 離開頁面（關閉、導覽去第度、入 bfcache）都要即刻放開相機 —— 唔好留住個綠燈著住。
+// 註：淨係切 tab／切 app 唔會觸發 pagehide；手機系統嗰陣會自己暫停鏡頭，
+// 返嚟之後如果條 track 斷咗，接收端會自動重開（見 ReceiverView.recoverCamera）
 window.addEventListener('pagehide', () => {
   sender.stop();
   receiver.stop();
