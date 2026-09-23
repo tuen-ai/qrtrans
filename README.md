@@ -24,10 +24,12 @@
 | 保證 | 點樣做到 |
 |---|---|
 | 零後端 | 純靜態網頁。冇 API、冇伺服器、冇資料庫 |
-| 零網絡請求 | 原始碼入面完全冇 `fetch` / `XHR` / `WebSocket` / `sendBeacon` |
+| 零網絡請求 | 原始碼入面完全冇 `fetch` / `XHR` / `WebSocket` / `sendBeacon`（service worker 代理同源請求除外） |
 | 零第三方 | QR 解碼用嘅 wasm 自我托管，唔行 CDN。冇字型、冇 analytics、冇 error reporting |
 | CSP 鎖死 | `connect-src 'self'` 令外送請求由瀏覽器層面擋住；`img-src` 亦都唔放行外部網域，連 CSS 都做唔到外送通道 |
+| **worker 都受 CSP 管** | `<meta>` CSP 管唔到 worker，而 worker 正正揸住檔案同鏡頭畫面。所以 worker 一律經 `spawnWorker` 開：有 service worker 就由佢喺 worker script 加 CSP header，冇就用 `blob:` 啟動器繼承頁面 CSP |
 | 產物層面阻斷 | build 時將依賴內建嘅 CDN 後備網址改成無效 scheme —— 就算覆寫被搞爛，結果都係即刻失敗而唔係靜靜雞出街 |
+| 唔准被 iframe 包住 | service worker 加 `frame-ancestors 'none'`；第一次開（未有 SW）用 JS 擋 |
 
 GitHub Pages 只係 host 程式碼（程式碼本身係公開嘅）。檔案內容只存在於瀏覽器記憶體同螢幕像素。
 
@@ -36,8 +38,14 @@ GitHub Pages 只係 host 程式碼（程式碼本身係公開嘅）。檔案內�
 驗證方法：
 
 ```bash
-npm test          # 私隱測試 + 真瀏覽器全程監聽網絡請求，斷言零外部請求
+npm test          # 私隱測試 + 真瀏覽器每個測試都攔截晒對外請求，斷言零外部請求
 ```
+
+私隱測試唔係 grep 幾個字咁簡單：原始碼係用 TypeScript 編譯器剝走註解之後
+再認識別字（`fetch?.()`、別名、`globalThis['fetch']` 都捉到）；CSP 逐條指令
+對死；build 產物入面嘅網址用白名單、網絡 API 嘅出現次數固定 —— 依賴升級
+偷偷加咗出街嘅程式碼都會即刻爆。仲有一個真瀏覽器測試，專登開一個會試圖
+出街嘅 worker，證明兩條開 worker 嘅路都真係俾 CSP 擋住。
 
 Service worker 亦都受同一套約束：佢係整個 app 入面唯一可以攔截所有請求嘅嘢，
 所以係手寫嘅（唔用 Workbox），只有幾十行，而且有測試守住佢**只准同源 GET**。
@@ -59,7 +67,12 @@ Service worker 亦都受同一套約束：佢係整個 app 入面唯一可以攔
 - **桌面 Chrome / Edge**：網址列右邊嘅安裝圖示
 
 裝咗之後全部資源（連 1MB 嘅 QR 解碼 wasm）都會 precache 落機，
-飛行模式一樣開得到、用得到。
+飛行模式一樣開得到、用得到。網絡卡住（有訊號但冇回應）都唔會白畫面 ——
+4 秒內就會出返 cache 入面嘅版本。
+
+有新版本嘅時候頂部會出「更新」提示，撳咗先會換（傳緊嘢會先問）。新版本
+一定要成套檔案都下載成功先會接手，唔會出現「換咗版本但 wasm 冇落到」、
+離線用唔到嘅情況。
 
 ### 揀啱設定
 
@@ -75,13 +88,23 @@ Service worker 亦都受同一套約束：佢係整個 app 入面唯一可以攔
 | 平衡 v27 3×3 | 2 px | **0/9** | 0 |
 | 極速 v40 2×2 | 2 px | **0/4** | 0 |
 
-發送頁面會按你揀嘅組合計出 1080p 鏡頭大約有幾多 px/模組，唔夠就會警告。
+發送頁面會按你揀嘅組合計出 1080p 鏡頭大約有幾多 px/模組，低過 3 就會警告
+（門檻同上面個表有測試對住，唔會再夾錯）。
+
+多碼並排嘅時候，帶檔名同 SHA-256 嘅 manifest 會**輪流**喺每一格出現 ——
+以前 2×2 會永遠釘死喺左上角，嗰格一反光就收齊晒都完成唔到。
 
 **幀率預設 30fps，而唔係 60fps。** LCD 有響應時間，連續幀會拖影 ——
 60fps 但掉一半幀，比 30fps 全收到更慢。收唔到就調低，唔好調高。
 
 其他貼士：螢幕亮度較高、熄咗自動亮度；維持成個 QR 連白邊都喺鏡頭畫面入面。
 兩邊都會自動申請 Wake Lock，唔使驚傳到一半熄屏。
+
+**⚠ 閃光警告：** 播放時 QR 會每秒閃 10–60 次（黑白高對比），有機會誘發光敏性
+癲癇。第一次播之前會問一次；系統揀咗「減少動態效果」就會預設用最慢嘅 10fps。
+
+**收到一半停咗唔使由頭嚟過。** 撳錯停止、轉咗 tab 再返嚟，再開鏡頭就會接住
+之前收到嘅 block。鏡頭俾系統截斷咗（例如第個 app 用咗鏡頭）亦會自動重開一次。
 
 ### 揀鏡頭（多鏡頭手機好重要）
 
@@ -96,8 +119,9 @@ Service worker 亦都受同一套約束：佢係整個 app 入面唯一可以攔
 而且睇落好似「靠近咗反而掃唔到」。
 
 所以選擇器會幫每個鏡頭評分，最適合嗰個排頭，唔建議嗰啲會標明。
-揀咗會記住，下次自動用返。**換鏡頭唔會丟失已收到嘅進度** —— 收到嘅
-block 同用邊個鏡頭無關，可以掃到一半先換。
+揀咗會記住，下次自動用返（記住嗰個鏡頭唔見咗就自動用返預設）。
+**換鏡頭唔會丟失已收到嘅進度** —— 收到嘅 block 同用邊個鏡頭無關，可以
+掃到一半先換。
 
 ---
 
@@ -148,9 +172,13 @@ fountain code 免費吸收嘅嘢。
 
 ### 每個熱路徑都搬離主線程
 
-- **發送**：fountain 產包 + QR 編碼喺 worker，維持 8 幀緩衝。主線程每幀只做一次 `drawImage`。可以開幾個 worker，各自負責 `frameIndex % workerCount === workerId` 嗰批 —— fountain 包獨立、次序無所謂，所以完全唔使協調
-- **接收**：2–4 個解碼 worker 輪流食幀；全部忙就**直接掉幀唔排隊**（排隊只會令延遲愈滾愈大）
+- **發送**：fountain 產包 + QR 編碼喺 worker，維持 8 幀緩衝。主線程每幀只做 `setMatrix`（查表將模組寫入 ImageData，一個像素一次寫 4 byte）同一次 `drawImage`。可以開幾個 worker，各自負責 `frameIndex % workerCount === workerId` 嗰批 —— fountain 包獨立、次序無所謂，所以完全唔使協調
+- **接收**：2–4 個解碼 worker 輪流食幀；全部忙就**直接掉幀唔排隊**（排隊只會令延遲愈滾愈大）。取幀用嘅 canvas 只會變大唔會變細 —— ROI 每幀郁一兩個像素，以前每次都重配 backing store
 - **統計面板 250ms 節流** —— 每幀寫 DOM 會實測拖低 decode fps
+
+接收端統計嘅 `CAPTURE MS` 係主線程每幀取幀（`drawImage` + `getImageData`）
+平均用幾耐。喺實機睇到佢長期高過 8 ms 而 `CAPTURE FPS` 跌，就係主線程
+追唔到 —— 嗰陣先值得將取幀搬入 worker（要處理 iOS 嘅 VideoFrame 限制）。
 
 ### ROI 鎖定
 
@@ -160,11 +188,14 @@ fountain code 免費吸收嘅嘢。
 ### 唔起眼但好緊要嘅細節
 
 - **QR 版本固定**，唔用 Auto —— 否則每幀大細會變，鏡頭不停重新對焦
-- **canvas 邊長夾成模組數嘅整數倍** —— 冇 half-pixel 灰邊，二值化乾淨好多
-- **二進位行 byte mode + ISO_8859_1** —— 當文字 UTF-8 編碼會令容量打對折兼搞爛資料，而 ISO_8859_1 係 QR 預設字集，唔會多出 ECI header 蝕位
+- **canvas 盡量用模組數嘅整數倍** —— 整數倍損失喺 15% 以內先用，否則填滿可用空間；兩種都熄咗 smoothing，永遠冇灰邊
+- **二進位直接用 byte mode 餵 `Uint8Array` 畀 node-qrcode** —— 當文字 UTF-8 編碼會令容量打對折兼搞爛資料；唔經字串，亦唔會多出 ECI header 蝕位（qr-roundtrip 有測）
 - **讀 zxing 嘅 `.bytes` 而唔係 `.text`** —— 同上，`.text` 會做字集轉換
 - **每幀有 CRC-32** —— QR 有 Reed-Solomon，但仍然有機會「成功解碼但內容錯」。一個壞包餵入 peeling 解碼器會靜靜雞污染一連串 block
 - **DATA 幀自述** —— 每幀都帶 blockCount 同 payloadSize，接收端第一個解到嘅幀就開始砌，唔使等 manifest。blockSize 由幀長度推導返，唔使佔位
+- **認 session 要 sessionId 同串流參數全部對得上** —— sessionId 得 16 bit，發送端換檔重播有 1/65536 機會撞號；淨睇 id 就會將兩個檔案溝入同一個解碼器。陌生幀要**連續**見到 3 個先切換，兩部機同時入鏡唔會不停來回切換
+- **CRC 唔係認證** —— 一個特登砌出嚟嘅幀可以話 K = 四十億。所以 K 同原檔大細有絕對上限，解 gzip 亦以 manifest 講嘅大細做上限（擋壓縮炸彈）
+- **gzip 要慳到一整個 block 先用** —— 幀數一樣嘅話，接收端就唔使多行一次解壓
 - **進度條數收到幾多幀，唔數解咗幾多 block** —— LT peeling 係後置爆發嘅，實測收到 75% 需要嘅幀先解出 1.9% block。用 block 數就會由頭到尾釘死喺 0% 再彈到 100%
 - **iOS 相機要 `frameRate: {exact}`** —— 用 `ideal` 佢會靜靜雞畀返 30fps 而且唔報錯
 - **rVFC 要 generation counter** —— 已排隊嘅 callback 會活過 `stop()` 並喺下一條 stream 復活，變成兩條 capture loop
@@ -194,37 +225,46 @@ src/
 │  ├─ soliton.ts     Robust Soliton + seed → block index 推導
 │  ├─ lt-encoder.ts  無限噴泉
 │  ├─ lt-decoder.ts  增量 peeling 解碼
-│  ├─ frame.ts       MANIFEST / DATA 幀格式 + CRC
+│  ├─ frame.ts       MANIFEST / DATA 幀格式 + CRC + 上限
+│  ├─ schedule.ts    發送端「每格播乜」（worker 同測試共用）
+│  ├─ session.ts     接收端「信邊啲幀」嘅狀態機（唔掂 DOM，可以單元測試）
 │  └─ crc32.ts, xor.ts
-├─ codec/        File ↔ gzip ↔ SHA-256 ↔ manifest
-├─ render/       qr-encode（編碼 + 檔位）、qr-painter、camera
-├─ workers/      encode.worker（產包+編 QR）、decode.worker（zxing）
-├─ ui/           sender、receiver、stats、install（PWA 安裝提示）
-└─ sw.ts         service worker（precache 清單由 Vite 插件喺 build 時填入）
+├─ codec/        File ↔ gzip ↔ SHA-256 ↔ manifest；收返嚟嘅檔名／MIME 消毒
+├─ render/       qr-encode（編碼 + 檔位）、qr-painter（排版）、grid-advice、camera、wake-lock
+├─ workers/      spawn（唯一開 worker 嘅地方）、encode.worker、decode.worker（zxing）
+├─ ui/           sender、receiver、stats、install（安裝同更新提示）、dom
+└─ sw.ts         service worker（precache 清單、cache 版本、CSP 由 Vite 插件喺 build 時填入）
 ```
 
 ### 測試
 
-96 個測試：
-
 | 檔案 | 測乜 |
 |---|---|
-| `protocol.test.ts` | PRNG 決定性同均勻度、CRC 已知向量、**兩端 index 推導一致性**、幀格式逐 bit 翻轉 |
-| `lt.test.ts` | LT 端到端：掉包 0–50%、亂序到達、隨機模糊測試、overhead 迴歸門檻 |
+| `protocol.test.ts` | PRNG 決定性同均勻度、CRC 已知向量、**兩端 index 推導一致性**、幀格式逐 bit 翻轉、CRC 啱但內容唔合理（版本、K 上限、長度欄位）都要拒、長檔名保留副檔名 |
+| `schedule.test.ts` | manifest 輪流喺每一格出現、幾個 worker × 幾格冇撞 seed |
+| `session.test.ts` | 接收端認 session：撞號唔溝檔、連續先切換、完成只報一次、配唔到記憶體唔搞爛狀態 |
+| `lt.test.ts` | LT 端到端：掉包 0–50%、亂序到達、隨機模糊測試、overhead 迴歸門檻、冗餘包計數 |
+| `codec.test.ts` | 壞 gzip、截短、長度唔啱、壓縮炸彈、冇 unhandled rejection、檔名／MIME 消毒 |
 | `qr-roundtrip.test.ts` | 任意二進位 → QR → zxing → 一模一樣。滿載、全 0x00/0xFF、高位 byte、容量邊界、確認冇 ECI |
-| `loopback.test.ts` | 真 File → gzip → fountain → QR 圖 → zxing → LT → gunzip → SHA-256，喺 25/30/50% 掉幀率下 |
-| `browser.test.ts` | 真 Chromium：發送端幀率同零外部請求；**用假鏡頭（Y4M 影片）跑完整接收端**，連 `camera.ts`、ROI 鎖定、worker pool 都覆蓋；**2×2 多碼並排端到端**；**換鏡頭唔會丟失進度**；**斷網之後重載 app 兼真係播到 QR** |
+| `grid.test.ts` | 發送端真正嘅多碼排版，每一格都解得到；px/模組警告同實測表一致 |
+| `loopback.test.ts` | 真 File → gzip → fountain → QR 圖 → zxing → LT → gunzip → SHA-256，用真正嘅 `FrameSchedule` 同 `ReceiveSession` |
+| `browser.test.ts` | 真 Chromium，**每個測試都攔截晒對外請求**：發送端；**2×2 + 兩個 worker 嘅真實畫面拎嚟解碼**；**worker CSP 探針**；離線、**更新要成套裝好先接手**、網絡卡住；**假鏡頭（Y4M 影片）跑完整接收端**；換鏡頭同停咗再開都唔會丟失進度；UI 細節 |
 | `progress.test.ts` | 證明進度條真係線性推進、單調不減、完成一定到 100% |
-| `camera.test.ts` | 用「故意唔理會 cancel」嘅假 video 測 rVFC 殭屍迴圈防護；相機約束階梯；鏡頭評分同列舉 |
-| `encode-perf.test.ts` | QR 編碼速度迴歸門檻（防止有人改返去自動揀 mask） |
-| `privacy.test.ts` | 私隱防線：唔准有外送 API、外部網域、CDN 殘留；CSP 內容；service worker 只准同源 |
-| `pwa.test.ts` | manifest 欄位、圖示齊全、sw.js 檔名穩定、precache 涵蓋 worker 同 wasm、註冊碼真係喺產物入面 |
+| `camera.test.ts` | rVFC 殭屍迴圈、開緊鏡頭嗰陣停止唔會留低開住嘅鏡頭、onFrame 掟錯唔會斷、track 被截斷會通知；相機約束階梯；鏡頭評分同列舉 |
+| `wake-lock.test.ts` | 重疊 request／release 唔會漏低 sentinel、返到前台重新攞 |
+| `encode-perf.test.ts` | 直接讀 QR format info 確認 mask 釘死喺 4（防止有人改返去自動揀，慢 13 倍） |
+| `privacy.test.ts` | 私隱防線：原始碼（剝走註解）冇外送 API、CSP 逐條對死、所有 worker 經 spawnWorker、SW 只准同源、產物網址白名單同網絡 API 次數 |
+| `pwa.test.ts` | manifest 欄位、圖示齊全、sw.js 檔名穩定、precache 涵蓋 worker 同 wasm、SW 嘅 CSP 同 index.html 一致、cache 版本跟內容走 |
+
+每個守住 bug 嘅測試都用「故意將修正還原」驗證過會失敗 —— 冇牙嘅測試比冇測試更差，
+因為佢會令人以為有人守住。
 
 ---
 
 ## 限制
 
-- 建議 8 MB 以內。再大就播好耐，而且接收端會食唔少記憶體
+- 建議 8 MB 以內。再大就播好耐，而且接收端會食唔少記憶體。硬上限係 1 GB 或者 262,144 個 block
+- 播放時會高速閃爍，有光敏性癲癇風險（見上面「閃光警告」）
 - 需要 HTTPS 先用得鏡頭
 - iPhone 請用 Safari。部分 app 內置瀏覽器（IG / FB / 微信）唔畀開鏡頭
 - 冇加密。air gap 本身已經幾私密，但如果想防旁人偷影，可以將檔案自己先加密再傳
