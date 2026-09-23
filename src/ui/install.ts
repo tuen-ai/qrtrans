@@ -101,23 +101,72 @@ export function setupInstall(): void {
   });
 }
 
+/** 同 sw.ts 嘅 SKIP_WAITING_MESSAGE 一致。 */
+const SKIP_WAITING_MESSAGE = 'qrtrans:skip-waiting';
+
 /**
- * 註冊 service worker。
+ * 註冊 service worker，並喺有新版本嗰陣出提示。
  *
  * 只喺 production build 做 —— dev 模式下 SW 會攔截住 Vite 嘅 HMR 請求，
  * 改咗嘢唔會即時反映，好易搞到人以為改動冇生效。
+ *
+ * **點解要有「更新」掣：** SW 唔會自己 skipWaiting（見 sw.ts），新版本要等
+ * 所有分頁閂晒先生效。但裝咗落主畫面嘅 app 好多時淨係收埋、從來唔會真係
+ * 閂 —— 冇呢個掣嘅話，私隱／安全修正可以幾日都去唔到用戶部機。
+ * `isBusy` 係俾個掣問「而家傳緊嘢未」：更新會重新載入頁面，傳緊就會斷。
  */
-export function registerServiceWorker(): void {
+export function registerServiceWorker(isBusy: () => boolean): void {
   if (!('serviceWorker' in navigator)) return;
   if (import.meta.env.DEV) return;
 
   window.addEventListener('load', () => {
     // 相對路徑：GitHub Pages 個 app 喺 /<repo>/ 之下，scope 要跟住
-    void navigator.serviceWorker.register('./sw.js').catch((err: unknown) => {
-      // 註冊唔到唔係致命 —— 得唔到離線能力，但 app 照用。
-      // 但一定要出聲：靜靜雞吞咗嘅話，「點解離線用唔到」就變成
-      // 一個完全冇線索嘅問題
-      console.warn('[qrtrans] service worker 註冊失敗，離線功能用唔到：', err);
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((registration) => watchForUpdate(registration, isBusy))
+      .catch((err: unknown) => {
+        // 註冊唔到唔係致命 —— 得唔到離線能力，但 app 照用。
+        // 但一定要出聲：靜靜雞吞咗嘅話，「點解離線用唔到」就變成
+        // 一個完全冇線索嘅問題
+        console.warn('[qrtrans] service worker 註冊失敗，離線功能用唔到：', err);
+      });
+  });
+}
+
+function watchForUpdate(registration: ServiceWorkerRegistration, isBusy: () => boolean): void {
+  const bar = document.querySelector<HTMLElement>('#update-bar');
+  const button = document.querySelector<HTMLButtonElement>('#update-btn');
+  if (!bar || !button) return;
+
+  let waiting: ServiceWorker | null = null;
+  let updating = false;
+
+  const offer = (worker: ServiceWorker) => {
+    // 第一次裝（頁面未俾任何 SW 管）唔算「新版本」
+    if (!navigator.serviceWorker.controller) return;
+    waiting = worker;
+    bar.hidden = false;
+  };
+
+  if (registration.waiting) offer(registration.waiting);
+  registration.addEventListener('updatefound', () => {
+    const installing = registration.installing;
+    installing?.addEventListener('statechange', () => {
+      if (installing.state === 'installed') offer(installing);
     });
+  });
+
+  button.addEventListener('click', () => {
+    if (!waiting) return;
+    if (isBusy() && !confirm('傳緊嘢。更新會重新載入頁面，而家嘅傳輸會中斷。確定？')) return;
+    updating = true;
+    button.disabled = true;
+    waiting.postMessage(SKIP_WAITING_MESSAGE);
+  });
+
+  // 新版本接手之後即刻重新載入，唔好用住舊頁面去 load 已經清走咗嘅舊資源。
+  // 一定要係用戶撳咗更新先好做 —— 第一次裝嘅時候 SW 接手都會觸發呢個事件
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (updating) location.reload();
   });
 }

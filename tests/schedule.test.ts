@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { FrameSchedule, cellSerial } from '../src/protocol/schedule';
+import { FrameSchedule, ScreenCursor, cellSerial } from '../src/protocol/schedule';
 import { LtEncoder } from '../src/protocol/lt-encoder';
 import { decodeFrame, encodeManifestFrame, manifestPeriod, type Manifest } from '../src/protocol/frame';
 import { randomBytes } from './helpers';
@@ -79,15 +79,16 @@ describe('FrameSchedule', () => {
   });
 
   it('幾個 worker × 幾格：每個 serial 啱啱好出現一次，冇撞 seed、冇漏', () => {
-    // worker w 負責 frameIndex = w, w + workerCount, …（見 encode.worker.ts）
+    // 用 encode worker 真正用嘅 ScreenCursor 分工
     for (const workerCount of [1, 2, 3]) {
       for (const grid of [1, 2, 3]) {
         const cells = grid * grid;
         const screensPerWorker = 20;
         const seen = new Set<number>();
         for (let w = 0; w < workerCount; w++) {
+          const cursor = new ScreenCursor(w, workerCount);
           for (let n = 0; n < screensPerWorker; n++) {
-            const frameIndex = w + n * workerCount;
+            const frameIndex = cursor.take();
             for (let cell = 0; cell < cells; cell++) {
               const serial = cellSerial(frameIndex, cells, cell);
               expect(seen.has(serial), `workers=${workerCount} grid=${grid} serial=${serial}`).toBe(false);

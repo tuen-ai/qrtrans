@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, inject } from 'vitest';
 import { readFileSync, existsSync, globSync } from 'node:fs';
 import { join } from 'node:path';
+import { computeCacheVersion, extractCsp } from '../vite.config';
 
 /**
  * PWA build 產物檢查。
@@ -10,8 +11,7 @@ import { join } from 'node:path';
  * app 表面上照行，但就係裝唔到、又或者離線開唔到。
  */
 
-const REPO = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
-const DIST = join(REPO, 'dist');
+const DIST = inject('distDir');
 
 function readDist(file: string): string {
   return readFileSync(join(DIST, file), 'utf8');
@@ -70,7 +70,31 @@ describe('Service worker', () => {
     const code = readDist('sw.js');
     expect(code).not.toContain('__PRECACHE_MANIFEST__');
     expect(code).not.toContain('__CACHE_VERSION__');
+    expect(code).not.toContain('__CSP__');
     expect(code).toMatch(/qrtrans-[0-9a-f]{12}/);
+  });
+
+  it('SW 加落 worker 嘅 CSP 同 index.html 嗰份一字不差', () => {
+    // 兩份唔同步嘅話，worker 就會用緊一份舊（或者寬鬆咗）嘅 CSP
+    const csp = extractCsp(readDist('index.html'));
+    expect(csp).toBeTruthy();
+    expect(readDist('sw.js')).toContain(JSON.stringify(csp).slice(1, -1));
+  });
+
+  it('cache 版本跟內容走：淨係改 index.html 都會換版本', () => {
+    // 以前只係 hash 檔名：淨係改 index.html（例如收緊 CSP）嘅話 sw.js 一個 byte
+    // 都唔變，瀏覽器唔會裝新版，離線開嘅 app shell 永遠停留喺舊版
+    const base: Array<[string, string]> = [
+      ['index.html', '<meta content="a">'],
+      ['assets/index-abc.js', 'x'],
+      ['sw.js', 'sw'],
+    ];
+    const v = computeCacheVersion(base);
+    expect(computeCacheVersion(base)).toBe(v);
+    expect(computeCacheVersion([['index.html', '<meta content="b">'], ...base.slice(1)])).not.toBe(v);
+    expect(computeCacheVersion([...base.slice(0, 2), ['sw.js', 'sw2']])).not.toBe(v);
+    // 名同內容之間有分隔，唔會因為搬字而撞
+    expect(computeCacheVersion([['ab', 'c']])).not.toBe(computeCacheVersion([['a', 'bc']]));
   });
 
   it('係 classic script（冇 import / export），否則舊瀏覽器註冊唔到', () => {
@@ -131,9 +155,8 @@ describe('HTML 入面嘅 PWA 掛鈎', () => {
   });
 
   it('CSP 冇擋住 service worker', () => {
-    const html = readDist('index.html');
-    const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)![1]!;
+    const csp = extractCsp(readDist('index.html'))!;
     // worker-src 要包 'self'，否則 SW 註冊唔到（而且係靜靜雞失敗）
-    expect(csp.replace(/\s+/g, ' ')).toMatch(/worker-src 'self'/);
+    expect(csp).toMatch(/worker-src 'self'/);
   });
 });

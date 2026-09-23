@@ -1,6 +1,6 @@
 import { LtEncoder } from '../protocol/lt-encoder';
 import { encodeManifestFrame, type Manifest } from '../protocol/frame';
-import { FrameSchedule, cellSerial } from '../protocol/schedule';
+import { FrameSchedule, ScreenCursor, cellSerial } from '../protocol/schedule';
 import { encodeQrMatrix, getProfile, type ProfileId, type QrProfile } from '../render/qr-encode';
 import { errorMessage } from '../util';
 
@@ -51,7 +51,8 @@ export type FromWorker = FrameMessage | { type: 'error'; message: string };
 interface Session {
   profile: QrProfile;
   grid: number;
-  workerCount: number;
+  /** 呢個 worker 負責邊啲畫面（見 ScreenCursor） */
+  cursor: ScreenCursor;
   schedule: FrameSchedule;
   /**
    * MANIFEST 幀成個 session 都一樣，所以佢嘅 QR 矩陣只需要編一次。
@@ -61,8 +62,6 @@ interface Session {
 }
 
 let session: Session | null = null;
-/** 呢個 worker 下一個要產嘅全域幀編號 */
-let frameIndex = 0;
 let credits = 0;
 let pumping = false;
 
@@ -81,6 +80,7 @@ function produceFrame(s: Session): void {
   const cells = grid * grid;
   const perCell = profile.size * profile.size;
   const modules = new Uint8Array(perCell * cells);
+  const frameIndex = s.cursor.take();
 
   for (let cell = 0; cell < cells; cell++) {
     const serial = cellSerial(frameIndex, cells, cell);
@@ -91,8 +91,6 @@ function produceFrame(s: Session): void {
   }
 
   post({ type: 'frame', size: profile.size, modules, grid }, [modules.buffer]);
-  // 跳去下一個屬於自己嘅編號
-  frameIndex += s.workerCount;
 }
 
 /**
@@ -134,7 +132,7 @@ function startSession(msg: StartMessage): Session {
   return {
     profile,
     grid: msg.grid,
-    workerCount: msg.workerCount,
+    cursor: new ScreenCursor(msg.workerId, msg.workerCount),
     schedule: new FrameSchedule(encoder, manifestFrame, msg.sessionId, msg.manifest, cells),
     manifestModules: encodeQrMatrix(manifestFrame, profile).modules,
   };
@@ -146,7 +144,6 @@ self.onmessage = (event: MessageEvent<ToWorker>) => {
   if (msg.type === 'start') {
     try {
       session = startSession(msg);
-      frameIndex = msg.workerId;
       credits = msg.prebuffer;
       pump();
     } catch (err) {

@@ -3,11 +3,13 @@ import { ScreenWakeLock } from '../render/wake-lock';
 import { decodeFrame, FLAG_GZIP } from '../protocol/frame';
 import { expectedPackets } from '../protocol/lt-decoder';
 import { ReceiveSession } from '../protocol/session';
-import { canGunzip, unpackPayload, type Unpacked } from '../codec/unpack';
+import { canGunzip, displayText, safeFileName, unpackPayload, type Unpacked } from '../codec/unpack';
 import { StatsPanel, RateMeter, formatBytes, formatRate, formatDuration } from './stats';
 import { must, setMessage } from './dom';
 import { errorMessage, formatSessionId } from '../util';
 import type { DecodeRequest, DecodeResponse, DecodeResult } from '../workers/decode.worker';
+import { spawnWorker } from '../workers/spawn';
+import decodeWorkerUrl from '../workers/decode.worker.ts?worker&url';
 
 /**
  * 接收端：相機 → worker pool 解 QR → LT 解碼 → 還原檔案。
@@ -86,7 +88,11 @@ export class ReceiverView {
   private readonly roiBox: HTMLElement;
   private readonly stage: HTMLElement;
   private readonly progressBar: HTMLElement;
+  private readonly progressTrack: HTMLElement;
   private readonly progressLabel: HTMLElement;
+  /** 讀屏軟件用嘅進度播報（每 10% 一次） */
+  private readonly announceEl: HTMLElement;
+  private lastAnnounced = -1;
   private readonly banner: HTMLElement;
   private readonly meta: HTMLElement;
   private readonly stats: StatsPanel;
@@ -151,7 +157,9 @@ export class ReceiverView {
     this.roiBox = must(root, '#roi-box');
     this.stage = must(root, '.camera-stage');
     this.progressBar = must(root, '#recv-progress');
+    this.progressTrack = must(root, '#recv-progress-track');
     this.progressLabel = must(root, '#recv-progress-label');
+    this.announceEl = must(root, '#recv-announce');
     this.banner = must(root, '#recv-banner');
     this.meta = must(root, '#recv-meta');
     this.stats = new StatsPanel(must(root, '#recv-stats'), STAT_KEYS);
@@ -167,6 +175,11 @@ export class ReceiverView {
     this.againBtn.addEventListener('click', () => void this.restart());
     this.downloadBtn.addEventListener('click', () => this.download());
     this.cameraSelect.addEventListener('change', () => void this.switchCamera(this.cameraSelect.value));
+  }
+
+  /** 開緊鏡頭或者掃緊。 */
+  get isBusy(): boolean {
+    return this.running || this.starting;
   }
 
   // ── 生命週期 ──────────────────────────────────────────
@@ -209,10 +222,14 @@ export class ReceiverView {
     this.running = true;
     this.recoveredFromEnded = false;
     if (!resume) this.startedAt = performance.now();
+    const hadFocus = this.setupEl.contains(document.activeElement) || this.doneEl.contains(document.activeElement);
     this.setupEl.hidden = true;
     this.doneEl.hidden = true;
     this.scanningEl.hidden = false;
     setMessage(this.noticeEl, '');
+    // 開始掣收埋咗：鍵盤／讀屏用戶嘅焦點唔好跌返去頁頂
+    if (hadFocus) this.stopBtn.focus({ preventScroll: true });
+    this.stage.scrollIntoView({ block: 'nearest' });
 
     const s = this.camera.settings;
     if (!resume && s?.width && s.height) {
@@ -260,12 +277,15 @@ export class ReceiverView {
     this.starting = false;
     this.teardown();
     this.stats.stop();
+    // 轉 tab／離開頁面都會叫 stop()：嗰陣焦點唔喺度，唔好搶走佢
+    const hadFocus = this.scanningEl.contains(document.activeElement);
     this.scanningEl.hidden = true;
     setMessage(this.noticeEl, '');
     // 已經有結果嘅話唔好熄咗個完成畫面
     if (this.doneEl.hidden) {
       this.setupEl.hidden = false;
       this.startBtn.disabled = false;
+      if (hadFocus) this.startBtn.focus({ preventScroll: true });
     }
   }
 
@@ -297,8 +317,21 @@ export class ReceiverView {
     this.captureMs = 0;
     this.requestId = 0;
     this.stats.reset();
-    this.progressBar.style.width = '0%';
+    this.setProgress(0);
     this.progressLabel.textContent = '搵緊 QR…';
+    this.lastAnnounced = -1;
+    this.announceEl.textContent = '';
+  }
+
+  private setProgress(pct: number): void {
+    this.progressBar.style.width = `${pct.toFixed(1)}%`;
+    this.progressTrack.setAttribute('aria-valuenow', pct.toFixed(0));
+    // 每 10% 讀一次就夠；逐幀讀會淹沒晒讀屏軟件
+    const step = Math.floor(pct / 10);
+    if (step !== this.lastAnnounced && step > 0 && step < 10) {
+      this.lastAnnounced = step;
+      this.announceEl.textContent = `已收大約 ${step * 10}%`;
+    }
   }
 
   private resetRoi(): void {
@@ -311,9 +344,7 @@ export class ReceiverView {
   private spawnPool(): void {
     const size = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
     for (let i = 0; i < size; i++) {
-      const worker = new Worker(new URL('../workers/decode.worker.ts', import.meta.url), {
-        type: 'module',
-      });
+      const worker = spawnWorker(decodeWorkerUrl);
       const pw: PoolWorker = { worker, busy: false, pendingId: null };
       worker.onmessage = (e: MessageEvent<DecodeResponse>) => {
         const msg = e.data;
@@ -641,7 +672,7 @@ export class ReceiverView {
   private onManifest(): void {
     const manifest = this.session.manifest;
     if (!manifest) return;
-    this.progressLabel.textContent = `${manifest.fileName} · ${formatBytes(manifest.originalSize)}`;
+    this.progressLabel.textContent = `${safeFileName(manifest.fileName)} · ${formatBytes(manifest.originalSize)}`;
     // manifest 好早就到（每 4–33 格一次）：部機解唔到 gzip 嘅話即刻講，
     // 唔好等用戶掃足成個檔案先話失敗
     if (manifest.flags & FLAG_GZIP && !canGunzip()) {
@@ -672,7 +703,7 @@ export class ReceiverView {
     // 就唔會再觸發多次 finish（每次都要成個檔案解壓兼計 SHA-256）
     this.teardown();
     this.stats.stop();
-    this.progressBar.style.width = '100%';
+    this.setProgress(100);
     this.progressLabel.textContent = '還原緊檔案…';
     this.stopBtn.disabled = true;
 
@@ -686,13 +717,14 @@ export class ReceiverView {
       this.setupEl.hidden = false;
       this.startBtn.disabled = false;
       this.showError(`還原失敗：${errorMessage(err)}`);
+      this.startBtn.focus({ preventScroll: true });
       return;
     }
     this.stopBtn.disabled = false;
     if (scan !== this.scanId) return; // 還原期間已經開始咗另一次掃描
 
     this.result = unpacked;
-    this.resultName = manifest.fileName;
+    this.resultName = safeFileName(manifest.fileName);
     this.scanningEl.hidden = true;
     this.doneEl.hidden = false;
 
@@ -701,10 +733,13 @@ export class ReceiverView {
     this.banner.textContent = unpacked.hashOk
       ? `✓ 傳輸完成 — ${formatBytes(manifest.originalSize)}，用咗 ${formatDuration(elapsed)}（${formatRate(rate)}）`
       : '⚠ 收齊咗，但 SHA-256 對唔上 — 檔案可能有損';
+    // hash 對唔上就唔好用個大大嘅主要掣引人下載一個壞咗嘅檔案
+    this.downloadBtn.textContent = unpacked.hashOk ? '下載檔案' : '照樣下載（可能有損）';
+    this.downloadBtn.classList.toggle('primary', unpacked.hashOk);
 
     const rows = [
-      `檔名：${manifest.fileName}`,
-      `類型：${manifest.mimeType || '未知'}`,
+      `檔名：${this.resultName}`,
+      `類型：${displayText(manifest.mimeType) || '未知'}`,
       `大細：${formatBytes(manifest.originalSize)}`,
       `Block：${manifest.blockCount} × ${manifest.blockSize} B`,
       `收到嘅幀：新 ${decoder.packetsNew} / 重複 ${decoder.packetsDup} / 冗餘 ${decoder.packetsRedundant}`,
@@ -719,6 +754,8 @@ export class ReceiverView {
         return div;
       }),
     );
+    // 用戶可能拿住部機對住螢幕、冇望住：焦點去下載掣，讀屏軟件會讀出結果
+    (unpacked.hashOk ? this.downloadBtn : this.banner).focus({ preventScroll: true });
   }
 
   private download(): void {
@@ -787,11 +824,11 @@ export class ReceiverView {
     // 用估算進度而唔係已解 block 數 —— 後者喺整個傳輸期間都會釘死喺 0%
     // 然後最後一刻彈到 100%（見 LtDecoder.estimatedProgress 嘅註釋）
     const pct = decoder.estimatedProgress * 100;
-    this.progressBar.style.width = `${pct.toFixed(1)}%`;
+    this.setProgress(pct);
     const manifest = this.session.manifest;
     if (manifest && !decoder.isComplete) {
       this.progressLabel.textContent =
-        `${manifest.fileName} · 收到 ${decoder.packetsNew} / 約 ${Math.ceil(expectedPackets(decoder.blockCount))} 幀（${pct.toFixed(0)}%）`;
+        `${safeFileName(manifest.fileName)} · 收到 ${decoder.packetsNew} / 約 ${Math.ceil(expectedPackets(decoder.blockCount))} 幀（${pct.toFixed(0)}%）`;
     }
   }
 
@@ -809,7 +846,7 @@ export class ReceiverView {
       return '鏡頭俾第個 app 佔用緊。請關閉其他用緊鏡頭嘅程式再試。';
     }
     if (!window.isSecureContext) {
-      return '鏡頭需要 HTTPS。請用 https:// 開呢一頁（localhost 例外）。';
+      return '鏡頭需要 HTTPS。請用 https 開頭嘅網址開呢一頁（localhost 例外）。';
     }
     if (FATAL_CAMERA_ERRORS.has(name)) return '開唔到鏡頭。';
     return errorMessage(err);

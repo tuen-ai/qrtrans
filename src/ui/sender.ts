@@ -14,6 +14,8 @@ import { StatsPanel, RateMeter, formatBytes, formatRate, formatDuration } from '
 import { must, setMessage } from './dom';
 import { errorMessage, formatSessionId } from '../util';
 import type { FromWorker, StartMessage, ToWorker } from '../workers/encode.worker';
+import { spawnWorker } from '../workers/spawn';
+import encodeWorkerUrl from '../workers/encode.worker.ts?worker&url';
 
 /**
  * 發送端：揀檔案 → 打包 → 開 worker 產 QR → 逐幀閃。
@@ -41,6 +43,12 @@ const FRAMES_PER_BLOCK_ESTIMATE = 1.5;
 const STAGE_HEIGHT_FRACTION = 0.62;
 /** `.qr-stage` 上下左右 padding 加埋（style.css 12px × 2）；全螢幕時係 0 */
 const STAGE_PADDING = 24;
+
+/** 用戶睇過閃光警告並確認咗（只問一次） */
+const FLASH_ACK_KEY = 'qrtrans.flash-warning-ack';
+const FLASH_CONFIRM =
+  '播放嗰陣個 QR 會高速閃爍（每秒 10–60 次，黑白高對比），有機會誘發光敏性癲癇。\n\n' +
+  '有光敏病史嘅人請唔好望住個螢幕。確定開始？';
 
 function encodeWorkerCount(targetFps: number, grid: number): number {
   const cores = navigator.hardwareConcurrency || 4;
@@ -181,6 +189,11 @@ export class SenderView {
     });
   }
 
+  /** 打包緊或者播緊。 */
+  get isBusy(): boolean {
+    return this.playback !== null || this.packing;
+  }
+
   // ── 設定階段 ──────────────────────────────────────────
 
   private buildProfileOptions(): void {
@@ -197,6 +210,10 @@ export class SenderView {
       // 手機做發送端：螢幕細，多格會令每格細到解唔到
       this.fpsSelect.value = '20';
       this.gridSelect.value = '1';
+    }
+    // 用戶喺系統揀咗「減少動態效果」：預設用最慢嘅閃爍（佢仲可以自己調高）
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      this.fpsSelect.value = '10';
     }
     this.targetFps = Number(this.fpsSelect.value);
     this.onProfileChange();
@@ -219,7 +236,11 @@ export class SenderView {
   }
 
   private wireFilePicking(): void {
-    this.dropZone.addEventListener('click', () => this.fileInput.click());
+    // 拖放區係一個 role="button" 嘅 div（唔係 <label>）：label 本身撳落就會
+    // 開一次揀檔案，再加埋呢度嘅 click() 就會彈兩次
+    this.dropZone.addEventListener('click', (e) => {
+      if (e.target !== this.fileInput) this.fileInput.click();
+    });
     this.dropZone.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
@@ -289,6 +310,11 @@ export class SenderView {
 
   private async start(): Promise<void> {
     if (!this.file || this.playback || this.packing) return;
+    // 高對比高速閃爍有機會誘發光敏性癲癇：第一次播之前一定要用戶確認
+    if (!flashWarningAcknowledged()) {
+      if (!confirm(FLASH_CONFIRM)) return;
+      acknowledgeFlashWarning();
+    }
     const file = this.file;
     const profile = getProfile(this.selectedProfileId());
     const grid = this.selectedGrid();
@@ -324,9 +350,13 @@ export class SenderView {
     this.framesShown = 0;
     this.startedAt = performance.now();
     this.lastFrameAt = 0;
+    const hadFocus = this.setupEl.contains(document.activeElement);
     this.setupEl.hidden = true;
     this.playingEl.hidden = false;
     setMessage(this.playNoticeEl, '');
+    // 開始掣收埋咗：鍵盤／讀屏用戶嘅焦點唔好跌返去頁頂
+    if (hadFocus) this.stopBtn.focus({ preventScroll: true });
+    this.stage.scrollIntoView({ block: 'nearest' });
 
     this.stats.set('檔案', packed.manifest.fileName);
     this.stats.set('原始大細', formatBytes(packed.manifest.originalSize));
@@ -353,9 +383,7 @@ export class SenderView {
   private spawnEncoders(packed: Packed, profile: QrProfile, grid: number, sessionId: number): void {
     const workerCount = encodeWorkerCount(this.targetFps, grid);
     for (let i = 0; i < workerCount; i++) {
-      const worker = new Worker(new URL('../workers/encode.worker.ts', import.meta.url), {
-        type: 'module',
-      });
+      const worker = spawnWorker(encodeWorkerUrl);
       worker.onmessage = (e: MessageEvent<FromWorker>) => this.onWorkerMessage(worker, e.data);
       worker.onerror = (e) => this.failPlayback(e.message || 'worker 出錯');
 
@@ -502,8 +530,11 @@ export class SenderView {
     this.stats.stop();
     this.painter.clear();
     setMessage(this.playNoticeEl, '');
+    // 轉 tab／離開頁面都會叫 stop()：嗰陣焦點唔喺度，唔好搶走佢
+    const hadFocus = this.playingEl.contains(document.activeElement);
     this.playingEl.hidden = true;
     this.setupEl.hidden = false;
+    if (hadFocus) this.startBtn.focus({ preventScroll: true });
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
   }
 
@@ -513,5 +544,21 @@ export class SenderView {
 
   private hideError(): void {
     setMessage(this.errorEl, '');
+  }
+}
+
+function flashWarningAcknowledged(): boolean {
+  try {
+    return localStorage.getItem(FLASH_ACK_KEY) === '1';
+  } catch {
+    return false; // 私隱模式：每次都問，寧願煩少少
+  }
+}
+
+function acknowledgeFlashWarning(): void {
+  try {
+    localStorage.setItem(FLASH_ACK_KEY, '1');
+  } catch {
+    // 記唔到就下次再問
   }
 }

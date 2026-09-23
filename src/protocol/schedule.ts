@@ -16,6 +16,31 @@ export function cellSerial(frameIndex: number, cells: number, cell: number): num
   return frameIndex * cells + cell;
 }
 
+/**
+ * 一個 encode worker 負責邊啲畫面：`workerId, workerId + workerCount, …`。
+ *
+ * 幾個 worker 之間唔使任何協調，就係靠呢個分工保證冇兩個 worker 產同一個
+ * 畫面。分錯嘅話完全睇唔出（每個畫面照樣解得到），淨係會靜靜雞重複播
+ * 同一批包，傳輸慢一倍 —— 所以一定要有測試守住。
+ */
+export class ScreenCursor {
+  private nextIndex: number;
+
+  constructor(
+    workerId: number,
+    private readonly workerCount: number,
+  ) {
+    this.nextIndex = workerId;
+  }
+
+  /** 攞下一個屬於呢個 worker 嘅全域畫面編號。 */
+  take(): number {
+    const index = this.nextIndex;
+    this.nextIndex += this.workerCount;
+    return index;
+  }
+}
+
 export class FrameSchedule {
   readonly period: number;
   private readonly scratch: Uint8Array;

@@ -3,6 +3,9 @@
   --panel: #14181d;
   --panel-2: #1b2027;
   --line: #2a323c;
+  /* 控制項（下拉選單、拖放區、掣、進度條）嘅邊框要夠對比先認得出係可以撳嘅嘢
+     （WCAG 1.4.11 要求 3:1；--line 得 1.3:1，淨係用嚟做裝飾性分隔線） */
+  --control-line: #6b7785;
   --ink: #e6edf3;
   --ink-dim: #8b98a5;
   --amber: #ffb454;
@@ -13,6 +16,13 @@
 
 * {
   box-sizing: border-box;
+}
+
+/* 任何 display 規則都會蓋過瀏覽器預設嘅 [hidden]{display:none}（例如
+   .install-bar 係 flex、.camera-picker 係 grid）—— 冇呢條，set 咗 hidden
+   都照樣顯示 */
+[hidden] {
+  display: none !important;
 }
 
 html,
@@ -30,7 +40,22 @@ body {
 .shell {
   max-width: 900px;
   margin: 0 auto;
-  padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
+  /* 裝咗落 iPhone 主畫面之後，狀態列係半透明疊喺內容上面（black-translucent），
+     唔留位嘅話頂欄同 tab 會俾時間同電量蓋住 */
+  padding: calc(16px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    calc(24px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+
+/* 只畀讀屏軟件讀，畫面上唔顯示 */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* ── 頂欄 ───────────────────────────────────────────── */
@@ -158,6 +183,20 @@ body {
   font-size: 13px;
 }
 
+.warning {
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--amber) 35%, transparent);
+  border-radius: 8px;
+  color: var(--ink-dim);
+  font-size: 13px;
+}
+
+.warning strong {
+  color: var(--amber);
+}
+
 .notice {
   margin: 12px 0 0;
   padding: 10px 12px;
@@ -188,7 +227,7 @@ body {
   align-items: center;
   justify-content: center;
   padding: 34px 16px;
-  border: 1px dashed var(--line);
+  border: 2px dashed var(--control-line);
   border-radius: 10px;
   background: var(--panel-2);
   text-align: center;
@@ -197,11 +236,16 @@ body {
 }
 
 .dropzone:hover,
-.dropzone:focus-visible,
 .dropzone.dragover {
   border-color: var(--amber);
   background: color-mix(in srgb, var(--amber) 6%, var(--panel-2));
-  outline: none;
+}
+
+/* 鍵盤焦點要一眼睇得出，唔可以同 hover 一樣淡 */
+.dropzone:focus-visible {
+  border-color: var(--amber);
+  outline: 2px solid var(--amber);
+  outline-offset: 3px;
 }
 
 .dropzone-icon {
@@ -245,7 +289,7 @@ body {
 select {
   padding: 8px 10px;
   background: var(--panel-2);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: 7px;
   color: var(--ink);
   font: inherit;
@@ -262,7 +306,7 @@ select {
 .btn {
   padding: 9px 20px;
   background: var(--panel-2);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: 8px;
   color: var(--ink);
   font: inherit;
@@ -272,6 +316,12 @@ select {
 
 .btn:hover:not(:disabled) {
   border-color: var(--ink-dim);
+}
+
+.btn:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
 }
 
 .btn:disabled {
@@ -300,6 +350,11 @@ select {
   margin-bottom: 14px;
 }
 
+/* 統計排喺 QR／鏡頭下面：手機上要一開始就見到要對準嗰樣嘢 */
+.panel > .stats:last-child {
+  margin: 16px 0 0;
+}
+
 .stat {
   padding: 7px 10px;
   background: var(--panel-2);
@@ -309,7 +364,7 @@ select {
 
 .stat-key {
   color: var(--ink-dim);
-  font-size: 10px;
+  font-size: 11px;
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
@@ -362,7 +417,7 @@ select {
   height: 8px;
   overflow: hidden;
   background: var(--panel-2);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: 999px;
 }
 
@@ -421,6 +476,8 @@ select {
   display: block;
   width: 100%;
   max-height: 60vh;
+  /* 手機瀏覽器網址列出現嗰陣 vh 會計大咗；支援 svh 就用細嗰個 */
+  max-height: 60svh;
   object-fit: contain;
 }
 
@@ -478,7 +535,8 @@ select {
 
 @media (max-width: 480px) {
   .shell {
-    padding: 12px 12px calc(20px + env(safe-area-inset-bottom));
+    padding: calc(12px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      calc(20px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
   }
 
   .panel {

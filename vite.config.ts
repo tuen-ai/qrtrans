@@ -18,8 +18,31 @@ function listPublicFiles(dir: string, base = dir): string[] {
   return out;
 }
 
+/** 由 HTML 抽出 `<meta>` CSP（連埋啲換行縮排壓成一行）。 */
+export function extractCsp(html: string): string | null {
+  const match = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
+  return match ? match[1]!.replace(/\s+/g, ' ').trim() : null;
+}
+
 /**
- * 將 `src/sw.ts` build 成一個唔帶 hash 嘅 `sw.js`，並且填入 precache 清單。
+ * Service worker 嘅 cache 版本 = **所有會被快取嘅檔案內容**嘅 hash。
+ *
+ * 唔可以淨係 hash 檔名：index.html 嘅檔名永遠唔變，淨係改 index.html
+ * （例如收緊 CSP）嘅話，sw.js 會一個 byte 都唔變 —— 瀏覽器就唔會裝新版，
+ * 離線開嘅 app shell 永遠停留喺舊版。SW 自己嘅程式碼都要計埋，否則改咗
+ * SW 邏輯都會沿用同一個 cache 名，舊 cache 永遠唔會清。
+ */
+export function computeCacheVersion(entries: Iterable<[name: string, content: string | Uint8Array]>): string {
+  const hasher = createHash('sha256');
+  for (const [name, content] of entries) {
+    hasher.update(name).update('\0').update(content).update('\0');
+  }
+  return hasher.digest('hex').slice(0, 12);
+}
+
+/**
+ * 將 `src/sw.ts` build 成一個唔帶 hash 嘅 `sw.js`，並且填入 precache 清單、
+ * cache 版本同 CSP。
  *
  * Service worker 嘅檔名一定要**穩定**（唔可以帶 hash）：瀏覽器係靠同一條
  * URL 去認返「同一個 SW」先知有冇更新。至於要 precache 邊啲檔案，就要
@@ -60,22 +83,34 @@ function serviceWorker(): Plugin {
         return;
       }
 
-      // 版本 = 清單 + public 檔案內容嘅 hash。帶 hash 嘅資源改咗內容檔名就會變，
-      // 但 public/ 嘅檔名係固定嘅，所以要連內容一齊計，否則改咗 icon 都唔會換 cache
-      const hasher = createHash('sha256').update(precache.join('\n'));
-      for (const file of publicFiles) hasher.update(readFileSync(join(ROOT, 'public', file)));
-      const version = hasher.digest('hex').slice(0, 12);
+      const html = bundle['index.html'];
+      const csp = html && html.type === 'asset' ? extractCsp(String(html.source)) : null;
+      if (!csp) {
+        this.error('index.html 入面搵唔到 CSP —— worker 會冇 CSP 保護');
+        return;
+      }
+
+      const entries: Array<[string, string | Uint8Array]> = [['sw.js', chunk.code]];
+      for (const file of bundled) {
+        const out = bundle[file]!;
+        entries.push([file, out.type === 'chunk' ? out.code : out.source]);
+      }
+      for (const file of publicFiles) entries.push([file, readFileSync(join(ROOT, 'public', file))]);
+      const version = computeCacheVersion(entries);
 
       // 唔可以寫死引號款式：minifier 會將單引號轉做雙引號，
       // 寫死就會靜靜雞取代唔到，出街嘅 SW precache 一個檔案都冇
       const before = chunk.code;
       chunk.code = before
         .replace(/(['"])__PRECACHE_MANIFEST__\1/, JSON.stringify(JSON.stringify(precache)))
+        .replace(/(['"])__CSP__\1/, JSON.stringify(csp))
         .replace('__CACHE_VERSION__', version);
 
-      if (chunk.code.includes('__PRECACHE_MANIFEST__') || chunk.code.includes('__CACHE_VERSION__')) {
-        this.error('service worker 嘅 placeholder 取代唔到 —— sw.js 出唔到街');
-        return;
+      for (const placeholder of ['__PRECACHE_MANIFEST__', '__CACHE_VERSION__', '__CSP__']) {
+        if (chunk.code.includes(placeholder)) {
+          this.error(`service worker 嘅 ${placeholder} 取代唔到 —— sw.js 出唔到街`);
+          return;
+        }
       }
 
       this.info(`service worker：precache ${precache.length} 個檔案，版本 ${version}`);
@@ -87,8 +122,8 @@ function serviceWorker(): Plugin {
  * 喺 build 產物層面物理性廢除任何 CDN 後備路徑。
  *
  * `zxing-wasm` 內建一個預設 `locateFile`，會去 jsDelivr 攞 wasm。
- * 我哋喺 decode.worker.ts 覆寫咗佢指去自我托管嘅檔案，而 CSP 亦都
- * 會擋住外部請求 —— 但「應該行唔到嗰度」唔係一個好嘅私隱保證。
+ * 我哋喺 decode.worker.ts 覆寫咗佢指去自我托管嘅檔案，而 worker 亦都
+ * 受 CSP 管（見 workers/spawn.ts）—— 但「應該行唔到嗰度」唔係一個好嘅私隱保證。
  *
  * 呢個插件將 CDN 主機名改成一個唔存在嘅 scheme，令就算有人日後
  * 唔小心搞爛咗覆寫，結果都係**即刻失敗**而唔係靜靜雞出街攞嘢。
@@ -114,6 +149,23 @@ function forbidCdnFallbacks(): Plugin {
 }
 
 /**
+ * dev server 專用：放寬 `style-src`。
+ *
+ * 正式版嘅 CSP 唔准 inline style（冇需要，亦少一個被注入嘅位）。但 Vite dev
+ * server 係靠 JS 塞 `<style>` 嚟做 CSS 熱更新，唔放寬嘅話 `npm run dev` 會
+ * 冇晒樣式。只喺 serve 模式生效 —— build 出街嘅永遠係 index.html 原文。
+ */
+function relaxCspForDev(): Plugin {
+  return {
+    name: 'qrtrans:dev-csp',
+    apply: 'serve',
+    transformIndexHtml(html) {
+      return html.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'");
+    },
+  };
+}
+
+/**
  * `base` 用相對路徑，令 build 出嚟嘅檔案喺 GitHub Pages 嘅
  * `/<repo>/` 子路徑下面都行得，唔使寫死 repo 名。
  *
@@ -122,7 +174,7 @@ function forbidCdnFallbacks(): Plugin {
  */
 export default defineConfig({
   base: './',
-  plugins: [basicSsl(), forbidCdnFallbacks(), serviceWorker()],
+  plugins: [basicSsl(), relaxCspForDev(), forbidCdnFallbacks(), serviceWorker()],
   server: {
     host: true, // 綁 0.0.0.0，手機喺同一個 Wi-Fi 下就連得到
     port: 5173,

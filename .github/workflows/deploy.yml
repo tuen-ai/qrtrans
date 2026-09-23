@@ -5,11 +5,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# 只需要讀 repo + 寫 Pages，唔好畀多餘權限
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+# 預設乜權限都冇，每個 job 只攞自己需要嘅。
+# build job 會行 npm ci（依賴嘅 install script）同成套 build／測試工具 ——
+# 呢個 app 唯一嘅承諾係「檔案唔會離開部機」，部署出去嘅 bundle 就係嗰條
+# 防線，所以唔可以畀 build 階段有能力自己發佈 Pages
+permissions: {}
 
 # 同一時間只跑一個部署；排住隊嘅就取消，唔好等
 concurrency:
@@ -19,8 +19,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 唔好將 GITHUB_TOKEN 留喺 .git/config 畀之後嘅步驟讀到
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -29,26 +34,20 @@ jobs:
 
       - run: npm ci
 
-      # 真瀏覽器測試（包括用假鏡頭跑完整接收端）要有 Chromium；
-      # 冇裝嘅話嗰兩個測試會自動跳過，但我哋想 CI 真係跑到
+      # 真瀏覽器測試（包括用假鏡頭跑完整接收端）要有 Chromium。
+      # CI 冇 Chromium 嘅話 browser.test.ts 會直接失敗，唔會靜靜雞跳過
       - name: 裝 Chromium
         run: npx playwright install --with-deps chromium
 
-      # 一定要喺測試之前 build：privacy.test.ts 其中一項係掃 dist/
-      # 有冇 CDN 主機殘留，冇 dist 嘅話嗰項會靜靜雞跳過
+      # 部署用嘅產物。測試嗰邊（globalSetup）會另外 build 一份去臨時資料夾，
+      # 唔會郁到呢個 dist/
       - name: Build
         run: npm run build
 
-      # 包含私隱防線檢查（唔准有外送 API、外部網域、CDN 殘留），
+      # 包含私隱防線檢查（唔准有外送 API、外部網域、CDN 殘留、CSP 放寬），
       # 唔過就唔部署
       - name: 跑測試
         run: npm run test:ci
-
-      # enablement: true 會順手幫個 repo 開埋 Pages（build_type=workflow），
-      # 唔使人手去 Settings 撳
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
 
       - uses: actions/upload-pages-artifact@v3
         with:
@@ -57,9 +56,18 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # enablement: true 會順手幫個 repo 開埋 Pages（build_type=workflow），
+      # 唔使人手去 Settings 撳
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
       - id: deployment
         uses: actions/deploy-pages@v4

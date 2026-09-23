@@ -11,13 +11,19 @@
       connect-src 'self' 令 fetch / XHR / WebSocket / sendBeacon 全部出唔到街，
       img-src 排除咗外部網域 —— 連 CSS background-image 都做唔到外送通道。
       即使將來有人唔小心加咗個網絡請求，瀏覽器都會直接擋。
+
+      呢份 <meta> 只管到呢一頁，管唔到 worker（worker 睇自己 script 嘅
+      response header）。所以 worker 一律經 workers/spawn.ts 開，service
+      worker 亦會喺 worker script 加返同一份 CSP header —— 份內容係 build 時
+      由呢度抄過去嘅，改呢度就得。frame-ancestors 喺 <meta> 會被忽略，
+      亦係由 service worker 用 header 補上。
     -->
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self';
                connect-src 'self';
                script-src 'self' 'wasm-unsafe-eval';
-               style-src 'self' 'unsafe-inline';
+               style-src 'self';
                img-src 'self' blob: data:;
                media-src 'self' blob:;
                worker-src 'self' blob:;
@@ -25,8 +31,7 @@
                base-uri 'none';
                form-action 'none'"
     />
-    <!-- 註：frame-ancestors 喺 <meta> 度會被瀏覽器忽略，只有 HTTP header 先生效，
-         所以唔擺喺度。GitHub Pages 送唔到自訂 header，呢一項要靠部署層提供。 -->
+    <meta name="referrer" content="no-referrer" />
 
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -53,8 +58,8 @@
           <span class="brand-sub">— 閃爍 QR 離線檔案傳輸</span>
         </div>
         <nav class="tabs" role="tablist" aria-label="模式">
-          <button class="tab" role="tab" data-mode="send" aria-selected="true">發送</button>
-          <button class="tab" role="tab" data-mode="receive" aria-selected="false">接收</button>
+          <button class="tab" role="tab" id="tab-send" aria-controls="view-send" data-mode="send" aria-selected="true">發送</button>
+          <button class="tab" role="tab" id="tab-receive" aria-controls="view-receive" data-mode="receive" aria-selected="false" tabindex="-1">接收</button>
         </nav>
       </header>
 
@@ -63,6 +68,11 @@
         冇伺服器、冇上傳、冇任何網絡請求 —— 資料淨係經螢幕上嘅光同相機傳送。
       </p>
 
+      <div class="install-bar" id="update-bar" role="status" hidden>
+        <span>有新版本。傳輸完之後撳「更新」就會用新版。</span>
+        <button class="btn" id="update-btn">更新</button>
+      </div>
+
       <div class="install-bar" id="install-bar" hidden>
         <span id="install-text">裝落主畫面就可以完全離線用，唔使開瀏覽器。</span>
         <button class="btn" id="install-btn" hidden>安裝</button>
@@ -70,24 +80,24 @@
       </div>
 
       <!-- ══════════════════════ 發送 ══════════════════════ -->
-      <section class="view" id="view-send" role="tabpanel">
+      <section class="view" id="view-send" role="tabpanel" aria-labelledby="tab-send">
         <div class="panel setup" id="send-setup">
-          <label class="dropzone" id="drop-zone" tabindex="0">
+          <div class="dropzone" id="drop-zone" role="button" tabindex="0" aria-labelledby="drop-title" aria-describedby="drop-hint">
             <input type="file" id="file-input" hidden />
             <span class="dropzone-icon" aria-hidden="true">＋</span>
-            <span class="dropzone-title">揀一個檔案，或者拖入嚟</span>
-            <span class="dropzone-hint">建議 8 MB 以內；大檔案會播好耐</span>
-          </label>
+            <span class="dropzone-title" id="drop-title">揀一個檔案，或者拖入嚟</span>
+            <span class="dropzone-hint" id="drop-hint">建議 8 MB 以內；大檔案會播好耐</span>
+          </div>
 
           <div class="controls">
             <div class="control">
               <label for="profile-select">QR 密度</label>
-              <select id="profile-select"></select>
+              <select id="profile-select" aria-describedby="profile-hint"></select>
               <small id="profile-hint"></small>
             </div>
             <div class="control">
               <label for="grid-select">同時顯示</label>
-              <select id="grid-select">
+              <select id="grid-select" aria-describedby="grid-hint">
                 <option value="1">1 個碼</option>
                 <option value="2" selected>2 × 2 = 4 個碼</option>
                 <option value="3">3 × 3 = 9 個碼</option>
@@ -96,27 +106,31 @@
             </div>
             <div class="control">
               <label for="fps-select">播放幀率</label>
-              <select id="fps-select">
+              <select id="fps-select" aria-describedby="fps-hint">
                 <option value="60">60 fps</option>
                 <option value="30" selected>30 fps</option>
                 <option value="20">20 fps</option>
                 <option value="15">15 fps</option>
                 <option value="10">10 fps</option>
               </select>
-              <small>螢幕反應唔切嘅話，調低反而快啲收完</small>
+              <small id="fps-hint">螢幕反應唔切嘅話，調低反而快啲收完</small>
             </div>
           </div>
 
+          <p class="warning" id="flash-warning">
+            <strong>⚠ 閃光警告：</strong>播放嗰陣個 QR 會每秒閃 10–60 次（黑白高對比），有機會誘發光敏性癲癇。
+            有光敏病史嘅人請唔好望住個螢幕，亦請留意身邊嘅人。
+          </p>
+
           <div class="actions">
-            <button class="btn primary" id="send-start" disabled>開始播放</button>
+            <button class="btn primary" id="send-start" aria-describedby="flash-warning" disabled>開始播放</button>
           </div>
-          <p class="error" id="send-error" hidden></p>
+          <p class="error" id="send-error" role="alert" hidden></p>
         </div>
 
         <div class="panel playing" id="send-playing" hidden>
-          <div class="stats" id="send-stats"></div>
           <div class="qr-stage" id="qr-stage">
-            <canvas id="qr-canvas"></canvas>
+            <canvas id="qr-canvas" role="img" aria-label="傳輸緊嘅 QR 碼（會高速閃爍）"></canvas>
           </div>
           <div class="actions">
             <button class="btn" id="send-fullscreen">全螢幕</button>
@@ -126,45 +140,59 @@
           <p class="tip">
             將手機鏡頭對正個 QR，維持成個碼連白邊都喺畫面入面。螢幕亮度較高啲、熄咗自動亮度會穩定好多。
           </p>
+          <div class="stats" id="send-stats"></div>
         </div>
       </section>
 
       <!-- ══════════════════════ 接收 ══════════════════════ -->
-      <section class="view" id="view-receive" role="tabpanel" hidden>
+      <section class="view" id="view-receive" role="tabpanel" aria-labelledby="tab-receive" hidden>
         <div class="panel setup" id="recv-setup">
           <p class="lead">用呢部機嘅鏡頭去掃另一部機上面閃緊嘅 QR。</p>
           <div class="actions">
             <button class="btn primary" id="recv-start">開啟鏡頭</button>
           </div>
-          <p class="error" id="recv-error" hidden></p>
+          <p class="error" id="recv-error" role="alert" hidden></p>
           <p class="tip">
             需要 HTTPS 先用得鏡頭。喺 iPhone 上請用 Safari；部分內置瀏覽器（IG / FB / 微信）唔畀開鏡頭。
+            掃描期間兩部機嘅畫面都會高速閃爍，有光敏問題請唔好直視。
           </p>
         </div>
 
         <div class="panel scanning" id="recv-scanning" hidden>
           <div class="camera-picker" id="camera-picker" hidden>
             <label for="camera-select">鏡頭</label>
-            <select id="camera-select"></select>
+            <select id="camera-select" aria-describedby="camera-hint"></select>
             <small id="camera-hint"></small>
           </div>
-          <div class="stats" id="recv-stats"></div>
           <div class="progress-wrap">
-            <div class="progress"><div class="progress-bar" id="recv-progress"></div></div>
+            <div
+              class="progress"
+              id="recv-progress-track"
+              role="progressbar"
+              aria-labelledby="recv-progress-label"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+            >
+              <div class="progress-bar" id="recv-progress"></div>
+            </div>
             <span class="progress-label" id="recv-progress-label">搵緊 QR…</span>
           </div>
           <div class="camera-stage">
-            <video id="camera-video" playsinline muted autoplay></video>
+            <video id="camera-video" playsinline muted autoplay aria-label="鏡頭預覽"></video>
             <div class="roi-box" id="roi-box" hidden></div>
           </div>
           <div class="actions">
             <button class="btn danger" id="recv-stop">停止</button>
           </div>
           <p class="notice" id="recv-notice" role="status" hidden></p>
+          <!-- 讀屏軟件用：每一成進度讀一次，唔好逐幀讀 -->
+          <p class="sr-only" id="recv-announce" role="status" aria-live="polite"></p>
+          <div class="stats" id="recv-stats"></div>
         </div>
 
         <div class="panel done" id="recv-done" hidden>
-          <div class="done-banner" id="recv-banner"></div>
+          <div class="done-banner" id="recv-banner" role="status" tabindex="-1"></div>
           <div class="done-meta" id="recv-meta"></div>
           <div class="actions">
             <button class="btn primary" id="recv-download">下載檔案</button>

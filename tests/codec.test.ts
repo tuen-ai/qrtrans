@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { packFile } from '../src/codec/pack';
-import { unpackPayload } from '../src/codec/unpack';
+import { safeFileName, safeMimeType, unpackPayload } from '../src/codec/unpack';
 import { readAllBytes, sha256, toHex, transformBytes } from '../src/codec/bytes';
 import { FLAG_GZIP, type Manifest } from '../src/protocol/frame';
 import { compressibleBytes, makeFile, randomBytes } from './helpers';
@@ -150,5 +150,43 @@ describe('readAllBytes', () => {
     await expect(readAllBytes(endless, 10_000)).rejects.toThrow(RangeError);
     expect(cancelled).toBe(true);
     expect(pulls).toBeLessThan(20);
+  });
+});
+
+describe('收返嚟嘅檔名同 MIME（任何人都砌得出，唔可以照單全收）', () => {
+  it('雙向覆寫字元唔可以令檔名扮成另一個類型', () => {
+    // 'invoice_\u202Efdp.exe' 喺畫面上會顯示成 'invoice_exe.pdf'
+    expect(safeFileName('invoice_\u202Efdp.exe')).toBe('invoice_fdp.exe');
+    expect(safeFileName('a\u2066b\u2069.txt')).toBe('ab.txt');
+  });
+
+  it('冇控制字元、冇路徑、唔會係空白或者隱藏檔', () => {
+    expect(safeFileName('a\u0000b\u0007\nc.txt')).toBe('abc.txt');
+    expect(safeFileName('../../.bashrc')).toBe('_.._.bashrc');
+    expect(safeFileName('C:\\Windows\\x.dll')).toBe('C__Windows_x.dll');
+    expect(safeFileName('.hidden')).toBe('hidden');
+    expect(safeFileName('')).toBe('download.bin');
+    expect(safeFileName('\u202E')).toBe('download.bin');
+  });
+
+  it('正常嘅中文、emoji 檔名原封不動', () => {
+    expect(safeFileName('會議紀錄（最終版）.pdf')).toBe('會議紀錄（最終版）.pdf');
+    expect(safeFileName('👨\u200D👩\u200D👧 相簿.zip')).toBe('👨\u200D👩\u200D👧 相簿.zip');
+  });
+
+  it('會喺 app 自己個 origin 行 script 嘅類型一律當 octet-stream', () => {
+    for (const active of ['text/html', 'image/svg+xml', 'application/xhtml+xml', 'text/xml', 'application/javascript', 'TEXT/HTML ']) {
+      expect(safeMimeType(active), active).toBe('application/octet-stream');
+    }
+    for (const passive of ['image/png', 'image/jpeg', 'video/mp4', 'audio/mpeg', 'application/pdf', 'text/plain', 'application/zip']) {
+      expect(safeMimeType(passive), passive).toBe(passive);
+    }
+    expect(safeMimeType('')).toBe('application/octet-stream');
+  });
+
+  it('還原出嚟嘅 Blob 用安全嘅 MIME', async () => {
+    const packed = await packFile(makeFile('page.html', compressibleBytes(1000), 'text/html'), BLOCK);
+    const out = await unpackPayload(packed.payload, packed.manifest);
+    expect(out.blob.type).toBe('application/octet-stream');
   });
 });

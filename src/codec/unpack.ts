@@ -19,6 +19,40 @@ export interface Unpacked {
   actualHash: string;
 }
 
+/**
+ * 控制字元同雙向覆寫字元。檔名係由 QR 收返嚟嘅 —— 即係任何人都砌得出 ——
+ * 而 `invoice_\u202Efdp.exe` 喺畫面上會顯示成 `invoice_exe.pdf`。
+ */
+const UNSAFE_CHARS = /[\p{Cc}\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/gu;
+
+/** 移除控制／雙向字元，畀收返嚟嘅文字安全咁顯示。 */
+export function displayText(s: string): string {
+  return s.normalize('NFC').replace(UNSAFE_CHARS, '');
+}
+
+/** 顯示同下載用嘅檔名：冇控制字元、冇路徑、唔會係空白或者隱藏檔。 */
+export function safeFileName(name: string): string {
+  const cleaned = displayText(name)
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/^[\s.]+/, '')
+    .trim();
+  return cleaned || 'download.bin';
+}
+
+/**
+ * 明確冇害、可以照發送端講嘅用嘅 MIME。其他（text/html、image/svg+xml、
+ * XML、JavaScript……）一律當 octet-stream：呢啲類型喺某啲平台（例如
+ * 主畫面 app）有機會被直接喺呢個 origin 打開，等於俾發送端喺度行 script。
+ * 副檔名照舊保留，所以部機一樣知道點開個檔案。
+ */
+const PASSIVE_MIME =
+  /^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|heic|heif)|video\/[\w.+-]+|audio\/[\w.+-]+|text\/(?:plain|csv)|application\/(?:pdf|zip|gzip|json|x-7z-compressed|x-tar|vnd\.[\w.+-]+))$/;
+
+export function safeMimeType(mime: string): string {
+  const m = mime.trim().toLowerCase();
+  return PASSIVE_MIME.test(m) ? m : DEFAULT_MIME;
+}
+
 /** 呢部機解唔解得 gzip。冇嘅話要喺傳輸途中就講，唔好等收齊先話失敗。 */
 export function canGunzip(): boolean {
   return typeof DecompressionStream === 'function';
@@ -58,7 +92,7 @@ export async function unpackPayload(payload: Bytes, manifest: Manifest): Promise
 
   return {
     bytes,
-    blob: new Blob([bytes], { type: manifest.mimeType || DEFAULT_MIME }),
+    blob: new Blob([bytes], { type: safeMimeType(manifest.mimeType) }),
     hashOk: expectedHash === actualHash,
     expectedHash,
     actualHash,
